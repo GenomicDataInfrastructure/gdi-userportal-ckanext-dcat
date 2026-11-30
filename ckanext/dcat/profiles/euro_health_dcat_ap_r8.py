@@ -99,7 +99,8 @@ AGENT_PREDICATES = (DCT.publisher, DCT.creator, HEALTHDCATAP.hdab, GEODCATAP.cus
 
 # R8 allows several values where the CKAN field holds one. When the loaded schema keeps the field
 # single-valued (`identifier` always; `dcat_type` and `url` unless the schema lists them, see LISTABLE),
-# the first value is kept and the others are dropped, with a warning (ADR 0001, Q3).
+# the first value is kept and the others are dropped, with a warning. `identifier` stays
+# single-valued by decision: consumers of the catalogue read it as one string.
 SINGLE_VALUED = (
     (DCT.identifier, "identifier"),
     (DCT.type, "dcat_type"),
