@@ -8,7 +8,8 @@ and related vocabularies. It supports CKAN 2.10, 2.11 and 2.12.
 ## Documentation
 
 The user guide is [docs/index.md](docs/index.md). It covers installation, configuration, endpoints,
-profiles and the harvester. The site is built with mkdocs from `mkdocs.yml`.
+profiles and the harvester. The site is built with mkdocs from `mkdocs.yml` and published at
+<https://docs.ckan.org/projects/ckanext-dcat>.
 
 ## Installation
 

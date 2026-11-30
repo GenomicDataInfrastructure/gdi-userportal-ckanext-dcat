@@ -1,5 +1,5 @@
 This page summarises the options. The names, defaults and descriptions are declared in
-`ckanext/dcat/config_declaration.yml`, which is the source of truth; change an option there.
+`ckanext/dcat/config_declaration.yml` and described here by hand, so change both when an option changes.
 
 ### General settings
 
@@ -50,7 +50,7 @@ The metadata profile a harvest source uses when its own setting names none. It m
 `ckanext.dcat.metadata_profiles`; otherwise the harvester reports an error.
 
 
-#### ckanext.dcat.metadata_profiles.<name>.rdf_profiles
+#### `ckanext.dcat.metadata_profiles.<name>.rdf_profiles`
 
 Example:
 

@@ -7,8 +7,6 @@
 
         pip install ckanext-dcat
 
-
-    
 2.  Enable the required plugins in your ini file:
 
         ckan.plugins = dcat dcat_rdf_harvester structured_data
