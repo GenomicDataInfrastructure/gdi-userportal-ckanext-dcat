@@ -6,7 +6,7 @@ from rdflib import DCAT, FOAF, PROV, RDF, RDFS, XSD, BNode, Literal, URIRef
 from rdflib.namespace import DCTERMS as DCT
 from rdflib.namespace import SKOS, Namespace
 
-from ckanext.dcat.profiles.base import VCARD, CleanedURIRef, URIRefOrLiteral
+from ckanext.dcat.profiles.base import SPDX, VCARD, CleanedURIRef, URIRefOrLiteral
 from ckanext.dcat.profiles.r8_authority_codes import AUTHORITY_CODES
 from ckanext.dcat.utils import resource_uri
 from ckanext.dcat.profiles.euro_health_dcat_ap import (
@@ -19,8 +19,14 @@ from ckanext.dcat.profiles.euro_health_dcat_ap import (
 
 log = logging.getLogger(__name__)
 
+# IRIs. What is read from the graph is taken as it is. What is written from a CKAN value goes through
+# CleanedURIRef, which encodes the characters that are not allowed in an IRI (a space, say) instead of
+# writing a term that cannot be serialized.
 IRI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 HEX_BINARY = re.compile(r"^(?:[0-9a-fA-F]{2})+$")
+HEX_WITH_COLONS = re.compile(r"^(?:[0-9a-fA-F]{2}:)+[0-9a-fA-F]{2}$")
+HEX_DIGITS = re.compile(r"^[0-9a-fA-F]+$")
+ALGORITHM_PREFIX = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
 
 # Core Vocabularies (the CPSV-AP contact point R8 requires on every health agent)
 CV = Namespace("http://data.europa.eu/m8g/")
@@ -146,13 +152,27 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
             dataset_dict["alternative_title"] = alternative_titles
 
         structured_data = self._object_value(dataset_ref, HEALTHDCATAP.hasStructuredData)
-        if structured_data is not None and structured_data.lower() in BOOLEANS:
-            dataset_dict["has_structured_data"] = BOOLEANS[structured_data.lower()]
+        if structured_data:
+            if structured_data.strip().lower() in BOOLEANS:
+                dataset_dict["has_structured_data"] = BOOLEANS[structured_data.strip().lower()]
+            else:
+                log.warning(
+                    "%s has healthdcatap:hasStructuredData %r, which is not a boolean; it is not read",
+                    dataset_ref,
+                    structured_data,
+                )
 
         for key, predicate in R8_AGENTS:
             agents = self._agents_details(dataset_ref, predicate)
             if agents:
                 dataset_dict[key] = agents
+            if len(agents) > 1:
+                log.warning(
+                    "%s has %d %s agents but R8 allows one; all are read, only the first is written",
+                    dataset_ref,
+                    len(agents),
+                    key,
+                )
 
         variables = self._parse_variables(dataset_ref)
         if variables:
@@ -160,9 +180,10 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
 
         for predicate, field in SINGLE_VALUED:
             if not self._dataset_field_is_list(field):
-                self._warn_about_dropped_values(dataset_ref, predicate, field)
+                values = self._warn_about_dropped_values(dataset_ref, predicate, field)
+                self._keep_the_first_value(dataset_dict, field, values)
         self._read_the_listed_fields(dataset_dict, dataset_ref)
-        self._warn_about_dropped_values_of_distributions(dataset_ref)
+        self._warn_about_dropped_values_of_distributions(dataset_dict, dataset_ref)
 
         self._parse_distribution_lists(dataset_dict, dataset_ref)
         self._parse_checksums(dataset_dict)
@@ -177,9 +198,10 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
     def graph_from_dataset(self, dataset_dict, dataset_ref):
         listed = {key: None for key, _ in LISTABLE if self._dataset_field_is_list(key)}
         resources = [self._resource_for_the_shared_writer(resource) for resource in dataset_dict.get("resources", [])]
-        super().graph_from_dataset(
-            {**dataset_dict, **listed, "qualified_attribution": [], "resources": resources}, dataset_ref
-        )
+        shared = {**dataset_dict, **listed, "qualified_attribution": [], "resources": resources}
+        # Not an R8 property: it is neither read (see parse_dataset) nor written
+        shared.pop("trusted_data_holder", None)
+        super().graph_from_dataset(shared, dataset_ref)
         self._add_qualified_attributions(dataset_ref, dataset_dict)
         self._add_the_listed_fields(dataset_ref, dataset_dict, listed)
 
@@ -199,13 +221,13 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
 
         structured_data = self._get_dict_value(dataset_dict, "has_structured_data")
         if structured_data not in (None, ""):
-            self.g.add(
-                (
-                    dataset_ref,
-                    HEALTHDCATAP.hasStructuredData,
-                    Literal(str(structured_data).lower() in ("true", "1"), datatype=XSD.boolean),
+            known = BOOLEANS.get(str(structured_data).strip().lower())
+            if known is None:
+                log.warning(
+                    "has_structured_data %r of %s is not a boolean; it is not written", structured_data, dataset_ref
                 )
-            )
+            else:
+                self.g.add((dataset_ref, HEALTHDCATAP.hasStructuredData, Literal(known, datatype=XSD.boolean)))
 
         self._expand_vocabulary_codes(dataset_ref)
         self._type_the_objects(dataset_ref)
@@ -216,15 +238,29 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
             self._graph_from_resource(resource_dict)
 
     def _warn_about_dropped_values(self, subject_ref, predicate, field):
-        values = {str(value) for value in self.g.objects(subject_ref, predicate)}
+        """The values of a property the loaded schema holds once, sorted: the first is the one to keep."""
+        values = sorted({str(value) for value in self.g.objects(subject_ref, predicate)})
         if len(values) > 1:
             log.warning(
-                "%s has %d values for %s but the field %s holds one; only the first is kept",
+                "%s has %d values for %s but the field %s holds one; only the first is kept (%r), dropped: %s",
                 subject_ref,
                 len(values),
                 predicate,
                 field,
+                values[0],
+                ", ".join(repr(value) for value in values[1:]),
             )
+        return values
+
+    def _keep_the_first_value(self, dataset_dict, field, values):
+        """What the shared parse kept of several values depends on the order of the graph; keep the first by sorting."""
+        if len(values) < 2:
+            return
+        if field in dataset_dict:
+            dataset_dict[field] = values[0]
+        for extra in dataset_dict.get("extras", []):
+            if extra.get("key") == field:
+                extra["value"] = values[0]
 
     def _expand_vocabulary_codes(self, dataset_ref):
         for vocabulary, predicates in VOCABULARIES.items():
@@ -294,7 +330,7 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
         return agents
 
     def _read_contact_point(self, agent, agent_ref):
-        contact_points = list(self.g.objects(agent_ref, CV.contactPoint))
+        contact_points = self._sorted_nodes(agent_ref, CV.contactPoint)
         if not contact_points:
             return
         if len(contact_points) > 1:
@@ -348,6 +384,13 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
         if not (isinstance(agents, list) and agents and self._not_empty_dict(agents[0])):
             return
 
+        if first_only and len(agents) > 1:
+            log.warning(
+                "%s has %d %s agents but R8 allows one; only the first is written",
+                dataset_ref,
+                len(agents),
+                agent_key,
+            )
         for agent in agents[:1] if first_only else agents:
             known = set(self.g.objects(dataset_ref, rdf_predicate))
             super()._add_agents(dataset_ref, {agent_key: [agent]}, agent_key, rdf_predicate)
@@ -360,10 +403,7 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
         for predicate in LEGACY_AGENT_PREDICATES:
             self.g.remove((agent_ref, predicate, None))
 
-        note = agent.get("publisher_note")
-        for lang, text in (note.items() if isinstance(note, dict) else [(None, t) for t in self._as_list(note)]):
-            if text:
-                self.g.add((agent_ref, DCT.description, Literal(text, lang=lang or None)))
+        self._write_publisher_note(agent_ref, agent.get("publisher_note"))
 
         if any(self.g.objects(agent_ref, CV.contactPoint)):
             # The same agent in another role: R8 allows one contact point
@@ -376,6 +416,8 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
         special_hours = self._as_list_of_dicts(agent.get("special_opening_hours"))
         if not (emails or pages or telephones or hours or special_hours):
             return
+        if not (emails or pages):
+            log.warning("the contact point of %s has no email and no contact page but R8 requires one of them", agent_ref)
 
         contact_point = BNode()
         self.g.add((agent_ref, CV.contactPoint, contact_point))
@@ -383,11 +425,27 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
         for email in emails:
             self.g.add((contact_point, CV.email, Literal(self._without_mailto(email))))
         for page in pages:
-            self.g.add((contact_point, CV.contactPage, URIRef(page)))
+            self.g.add((contact_point, CV.contactPage, CleanedURIRef(page)))
         for telephone in telephones:
             self.g.add((contact_point, CV.telephone, Literal(telephone)))
         self._add_temporal_entities(contact_point, CV.openingHours, hours)
         self._add_temporal_entities(contact_point, CV.specialOpeningHoursSpecification, special_hours)
+
+    def _write_publisher_note(self, agent_ref, note):
+        """R8 allows one dct:description on an agent: the one in the default language, else the first by language."""
+        notes = note.items() if isinstance(note, dict) else [(None, text) for text in self._as_list(note)]
+        notes = sorted(((lang, text) for lang, text in notes if text), key=lambda item: (item[0] != self._default_lang, item[0] or ""))
+        if not notes:
+            return
+        lang, text = notes[0]
+        self.g.add((agent_ref, DCT.description, Literal(text, lang=lang or None)))
+        if len(notes) > 1:
+            log.warning(
+                "the publisher note of %s has %d languages but R8 allows one dct:description; only %r is written",
+                agent_ref,
+                len(notes),
+                lang,
+            )
 
     # --- opening hours -------------------------------------------------------------------
 
@@ -437,6 +495,8 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
             frequencies = self._strings(entity.get("frequency"))
             if not (descriptions or frequencies):
                 continue
+            if not descriptions:
+                log.warning("opening hours of %s have no description but R8 requires one dct:description", subject)
             node = BNode()
             self.g.add((subject, predicate, node))
             self.g.add((node, RDF.type, TIME.TemporalEntity))
@@ -452,25 +512,25 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
 
     def _parse_variables(self, dataset_ref):
         groups = []
-        for group_ref in self.g.objects(dataset_ref, HEALTHDCATAP.hasVariables):
+        for group_ref in self._sorted_nodes(dataset_ref, HEALTHDCATAP.hasVariables):
             group = {}
             self._put(group, "title_translated", self._translated(group_ref, DCT.title))
 
             tables = []
-            for table_ref in self.g.objects(group_ref, CSVW.table):
+            for table_ref in self._sorted_nodes(group_ref, CSVW.table):
                 table = {}
                 self._put(table, "title_translated", self._translated(table_ref, DCT.title))
                 self._put(table, "keyword", sorted(str(k) for k in self.g.objects(table_ref, DCAT.keyword)))
-                self._put(table, "url", self._first(table_ref, CSVW.url))
+                self._put(table, "url", self._first_sorted(table_ref, CSVW.url))
 
                 columns = []
-                for column_ref in self.g.objects(table_ref, CSVW.column):
+                for column_ref in self._sorted_nodes(table_ref, CSVW.column):
                     column = {}
-                    self._put(column, "name", self._first(column_ref, CSVW.name))
+                    self._put(column, "name", self._first_sorted(column_ref, CSVW.name))
                     self._put(column, "title_translated", self._translated(column_ref, CSVW.title))
                     self._put(column, "description_translated", self._translated(column_ref, DCT.description))
-                    self._put(column, "datatype", self._first(column_ref, CSVW.datatype))
-                    self._put(column, "property_url", self._first(column_ref, CSVW.propertyUrl))
+                    self._put(column, "datatype", self._first_sorted(column_ref, CSVW.datatype))
+                    self._put(column, "property_url", self._first_sorted(column_ref, CSVW.propertyUrl))
                     columns.append(column)
                 # The graph has no order; sorting keeps the result stable
                 self._put(table, "columns", sorted(columns, key=lambda c: c.get("name", "")))
@@ -494,7 +554,7 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                 for keyword in self._as_list(table.get("keyword")):
                     self.g.add((table_ref, DCAT.keyword, Literal(keyword)))
                 if table.get("url"):
-                    self.g.add((table_ref, CSVW.url, URIRef(table["url"])))
+                    self.g.add((table_ref, CSVW.url, CleanedURIRef(table["url"])))
 
                 for column in self._as_list_of_dicts(table.get("columns")):
                     column_ref = BNode()
@@ -507,7 +567,7 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                     if column.get("datatype"):
                         self.g.add((column_ref, CSVW.datatype, Literal(column["datatype"])))
                     if column.get("property_url"):
-                        self.g.add((column_ref, CSVW.propertyUrl, URIRef(column["property_url"])))
+                        self.g.add((column_ref, CSVW.propertyUrl, CleanedURIRef(column["property_url"])))
 
     # --- distributions and their data services -------------------------------------------
 
@@ -549,6 +609,13 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                     if texts:
                         service[key] = texts
                     found = True
+                for key, predicate in MULTILINGUAL_SERVICE_FIELDS:
+                    if (key, predicate) in multilingual:
+                        continue
+                    values = sorted({text for text in self._object_value_list(node, predicate) if text})
+                    if len(values) > 1:
+                        service[key] = values[0]
+                        found = True
             if found and is_json:
                 resource_dict["access_services"] = json.dumps(services)
 
@@ -560,30 +627,74 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
         """The R8 schema has a ``checksum`` entity; the gdi_current one has the plain fields ``hash`` and ``hash_algorithm``."""
         return bool(self._schema_resource_field("checksum"))
 
-    def _parse_checksums(self, dataset_dict):
-        """``spdx:Checksum`` (0..1): the algorithm (an SPDX member) and the value (``xsd:hexBinary``), kept in ``checksum``."""
+    @staticmethod
+    def _normalise_checksum(value):
+        """The checksum value as lower-case hex, when only its notation has to change; else None.
+
+        ``sha256:AB12``, ``AB:12`` and `` ab12 `` are all ``ab12``. Anything that is not an even number of
+        hex digits after that (base64, odd length, other characters) is not ``xsd:hexBinary``.
+        """
+        text = "".join(str(value).split())
+        if HEX_WITH_COLONS.match(text):
+            text = text.replace(":", "")
+        else:
+            prefix, _, rest = text.partition(":")
+            if rest and ALGORITHM_PREFIX.match(prefix) and not HEX_DIGITS.match(prefix):
+                text = rest
+        return text.lower() if HEX_BINARY.match(text) else None
+
+    def _parse_checksums(self, dataset_dict, dataset_ref=None):
+        """``spdx:Checksum`` (0..1): the algorithm (an SPDX member) and the value, kept in ``checksum``.
+
+        A value that is not hexadecimal is kept as it is, with a warning: the strict check is made on write.
+        """
         if not self._checksum_is_an_entity():
             return
         for resource_dict in dataset_dict.get("resources", []):
+            nodes = list(self.g.objects(URIRef(resource_dict["distribution_ref"]), SPDX.checksum)) if resource_dict.get("distribution_ref") else []
+            if len(nodes) > 1:
+                log.warning(
+                    "%s has %d spdx:checksum nodes but R8 allows one; only the last read is kept",
+                    resource_dict.get("uri"),
+                    len(nodes),
+                )
             algorithm = str(resource_dict.pop("hash_algorithm", "") or "")
             value = str(resource_dict.pop("hash", "") or "").strip()
-            if value and not HEX_BINARY.match(value):
-                log.warning("the checksum value %r of %s is not hexadecimal; it is not kept", value, resource_dict.get("uri"))
-                value = ""
+            if value:
+                normalised = self._normalise_checksum(value)
+                if normalised is None:
+                    log.warning(
+                        "the checksum value %r of %s is not hexadecimal (xsd:hexBinary); it is kept as it is",
+                        value,
+                        resource_dict.get("uri"),
+                    )
+                else:
+                    value = normalised
             checksum = {}
             self._put(checksum, "algorithm", algorithm)
-            self._put(checksum, "checksum_value", value.lower())
+            self._put(checksum, "checksum_value", value)
             if checksum:
                 resource_dict["checksum"] = [checksum]
 
     def _checksum_for_the_shared_writer(self, resource_dict):
         """The shared writer writes ``hash`` and ``hash_algorithm`` as an ``spdx:Checksum``; the value is lower case."""
-        (checksum, *_) = self._as_list_of_dicts(resource_dict.get("checksum")) or [{}]
+        checksums = self._as_list_of_dicts(resource_dict.get("checksum")) or [{}]
+        checksum = checksums[0]
+        if len(checksums) > 1:
+            log.warning(
+                "%s has %d checksums but R8 allows one; only the first is written", resource_dict.get("uri"), len(checksums)
+            )
         value = str(checksum.get("checksum_value") or "").strip()
-        if value and not HEX_BINARY.match(value):
-            log.warning("the checksum value %r of %s is not hexadecimal; it is not written", value, resource_dict.get("uri"))
-            value = ""
-        resource_dict["hash"] = value.lower()
+        if value:
+            normalised = self._normalise_checksum(value)
+            if normalised is None:
+                log.warning(
+                    "the checksum value %r of %s is not hexadecimal (xsd:hexBinary); the checksum is not written",
+                    value,
+                    resource_dict.get("uri"),
+                )
+            value = normalised or ""
+        resource_dict["hash"] = value
         resource_dict["hash_algorithm"] = checksum.get("algorithm") or ""
 
     def _distribution_field_is_list(self, key):
@@ -646,7 +757,7 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
         for key, predicate in LISTABLE_DISTRIBUTION:
             if self._distribution_field_is_list(key):
                 for value in self._strings(resource_dict.get(key)):
-                    target = URIRef(value)
+                    target = CleanedURIRef(value)
                     self.g.add((distribution_ref, predicate, target))
                     self.g.add((target, RDF.type, RDFS.Resource))
         if not self._distribution_field_is_list("rights"):
@@ -657,11 +768,15 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                 try:
                     labels = json.loads(labels)
                 except ValueError:
+                    log.warning("the rights label %r of %s is not JSON; it is not written", labels, distribution_ref)
                     labels = {}
             uri = statement.get("uri")
+            if uri and not IRI_SCHEME.match(uri):
+                log.warning("the rights uri %r of %s is not an IRI; it is not written", uri, distribution_ref)
+                uri = None
             if not uri and not labels:
                 continue
-            node = URIRef(uri) if uri and IRI_SCHEME.match(uri) else BNode()
+            node = CleanedURIRef(uri) if uri else BNode()
             self.g.add((distribution_ref, DCT.rights, node))
             self.g.add((node, RDF.type, DCT.RightsStatement))
             self._add_translated(node, RDFS.label, labels)
@@ -698,11 +813,10 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
     def _drop_what_is_not_an_r8_distribution_property(dataset_dict):
         """The HealthDCAT-AP parse reads a retention period of a distribution; R8 has it on the dataset only.
 
-        ``distribution_ref`` only links a resource to its node while parsing.
+        ``distribution_ref`` stays: it is how a profile chained after this one finds the node of a resource.
         """
         for resource_dict in dataset_dict.get("resources", []):
             resource_dict.pop("retention_period", None)
-            resource_dict.pop("distribution_ref", None)
 
     def _remove_distribution_retention_period(self, distribution_ref):
         for period in list(self.g.objects(distribution_ref, HEALTHDCATAP.retentionPeriod)):
@@ -728,7 +842,7 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
             if node is None:
                 continue
             for page in self._as_list(service.get("documentation")):
-                self.g.add((node, FOAF.page, URIRef(page)))
+                self.g.add((node, FOAF.page, CleanedURIRef(page)))
             self._tidy_the_texts_of_a_service(node)
             for value in list(self.g.objects(node, DCT.accessRights)):
                 if isinstance(value, URIRef):
@@ -751,8 +865,9 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                     self.g.remove((node, predicate, value))
                 elif predicate == DCAT.endpointDescription and IRI_ONLY.match(text):
                     self.g.remove((node, predicate, value))
-                    self.g.add((node, predicate, URIRef(text)))
-                    self.g.add((URIRef(text), RDF.type, RDFS.Resource))
+                    target = CleanedURIRef(text)
+                    self.g.add((node, predicate, target))
+                    self.g.add((target, RDF.type, RDFS.Resource))
 
     def _write_literals_as_nodes(self, subject, predicate, rdf_class):
         """R8 wants an IRI or a blank node for a format or media type, not the plain text CKAN keeps."""
@@ -764,15 +879,20 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                 self.g.add((node, RDF.type, rdf_class))
                 self.g.add((node, RDFS.label, value))
 
-    def _warn_about_dropped_values_of_distributions(self, dataset_ref):
+    def _warn_about_dropped_values_of_distributions(self, dataset_dict, dataset_ref):
         for distribution_ref in self._distributions(dataset_ref):
+            resource_dict = next(
+                (r for r in dataset_dict.get("resources", []) if r.get("distribution_ref") == str(distribution_ref)), None
+            )
             for predicate, field in (
                 (DCAT.accessURL, "access_url"),
                 (DCAT.downloadURL, "download_url"),
                 (DCT.rights, "rights"),
             ):
                 if not self._distribution_field_is_list(field):
-                    self._warn_about_dropped_values(distribution_ref, predicate, f"resources.{field}")
+                    values = self._warn_about_dropped_values(distribution_ref, predicate, f"resources.{field}")
+                    if resource_dict is not None and len(values) > 1:
+                        resource_dict[field] = self._value_of(sorted(self.g.objects(distribution_ref, predicate), key=str)[0])
             for service_ref in self.g.objects(distribution_ref, DCAT.accessService):
                 for key, predicate in MULTILINGUAL_SERVICE_FIELDS:
                     if not self._service_field_is_multilingual(key):
@@ -791,8 +911,12 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
             known = self._subfields(self._schema_field(key))
             for agent in self._as_list_of_dicts(dataset_dict.get(key)):
                 for subfield in CONTACT_POINT_SUBFIELDS:
-                    if subfield not in known:
-                        agent.pop(subfield, None)
+                    if subfield not in known and agent.pop(subfield, None):
+                        log.warning(
+                            "agent %s has %s but the schema has no such subfield; it is not imported",
+                            agent.get("uri") or agent.get("name") or "(unnamed)",
+                            subfield,
+                        )
 
         known = self._subfields(self._schema_resource_field("access_services"))
         for resource_dict in dataset_dict.get("resources", []):
@@ -822,6 +946,10 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
         for service in services:
             if "documentation" not in known and "documentation" in service:
                 service.pop("documentation")
+                log.warning(
+                    "data service %s has documentation but the schema has no such subfield; it is not imported",
+                    service.get("uri") or service.get("access_service_ref") or "(unnamed)",
+                )
                 changed = True
             if known:
                 changed |= self._drop_the_structures_the_schema_has_no_subfield_for(service, known, "data service")
@@ -897,6 +1025,9 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
             if not value:
                 continue
             values = self._strings(value)
+            if not values:
+                agent.pop(key, None)
+                continue
             agent[key] = values if self._agent_subfield_is_list(key) else values[0]
 
     def _agent_subfield_is_list(self, subfield):
@@ -997,7 +1128,13 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
             if isinstance(value, Literal):
                 texts = [value]
             else:
-                texts = list(self.g.objects(value, RDFS.label)) or [value]
+                texts = list(self.g.objects(value, RDFS.label))
+                if not texts and isinstance(value, BNode):
+                    # The id of a blank node says nothing to a reader: its text, or nothing
+                    text = self._blank_node_text(value)
+                    texts = [Literal(text)] if text else []
+                elif not texts:
+                    texts = [value]
             for text in texts:
                 lang = getattr(text, "language", None) or self._default_lang
                 found.setdefault(lang, set()).add(str(text))
@@ -1039,7 +1176,8 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                 if self._relationship_subfield_is_list(key):
                     details[key] = sorted(set(self._object_value_list(node, rdf_predicate)))
                 else:
-                    details[key] = self._object_value(node, rdf_predicate)
+                    values = sorted({text for text in self._object_value_list(node, rdf_predicate) if text})
+                    details[key] = values[0] if values else ""
             relations.append(details)
         return relations
 
@@ -1060,6 +1198,27 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
 
     # --- small helpers -------------------------------------------------------------------
 
+    def _value_of(self, node):
+        """What the shared parse makes of one object: a literal as text, a node as its label or text, an IRI as it is."""
+        if isinstance(node, Literal):
+            return str(node)
+        label = next(iter(sorted(self.g.objects(node, RDFS.label), key=str)), None)
+        if label is not None:
+            return str(label)
+        if isinstance(node, BNode):
+            return self._blank_node_text(node)
+        return str(node)
+
+    def _sorted_nodes(self, subject, predicate):
+        """The objects of a property in an order that does not depend on how the graph was built."""
+
+        def key(node):
+            if isinstance(node, BNode):
+                return (1, "", sorted((str(p), str(o)) for p, o in self.g.predicate_objects(node)))
+            return (0, str(node), [])
+
+        return sorted(self.g.objects(subject, predicate), key=key)
+
     @staticmethod
     def _subfields(field):
         return {f["field_name"] for f in (field or {}).get("repeating_subfields", [])}
@@ -1068,6 +1227,10 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
         """The first object as a string. Unlike _object_value this never swaps an IRI for its label."""
         value = next(iter(self.g.objects(subject, predicate)), None)
         return str(value) if value is not None else ""
+
+    def _first_sorted(self, subject, predicate):
+        """The first of the objects by their text: the same on every run. Never swaps an IRI for its label."""
+        return next(iter(sorted(str(value) for value in self.g.objects(subject, predicate))), "")
 
     def _translated(self, subject, predicate):
         values = self._object_value(subject, predicate, multilingual=True)
@@ -1093,6 +1256,9 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
     @staticmethod
     def _as_list(value):
         if isinstance(value, str):
+            if value.lstrip()[:1] not in ("[", "{"):
+                # Only a JSON list or object is decoded: "1e5", "true" and "null" are text
+                return [value] if value.strip() else []
             try:
                 value = json.loads(value)
             except ValueError:

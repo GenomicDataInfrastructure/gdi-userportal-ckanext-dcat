@@ -1,5 +1,6 @@
 import datetime
 import json
+import logging
 from urllib.parse import quote
 
 from ckan.lib.helpers import resource_formats
@@ -12,6 +13,8 @@ from rdflib.namespace import ORG, RDF, RDFS, SKOS, XSD, Namespace
 
 from ckanext.dcat.utils import DCAT_EXPOSE_SUBCATALOGS
 from ckanext.dcat.validators import is_date, is_year, is_year_month
+
+log = logging.getLogger(__name__)
 
 CNT = Namespace("http://www.w3.org/2011/content#")
 CR = Namespace("http://mlcommons.org/croissant/")
@@ -1031,12 +1034,20 @@ class RDFProfile(object):
     def _as_dict_list(value):
         """
         A dict, or the list of dicts that the parser and repeating subfields give,
-        as a list of dicts. Anything else gives an empty list.
+        as a list of dicts. A JSON string of those is decoded. Anything else gives an empty
+        list, with a warning when there was a value.
         """
+        if isinstance(value, str) and value.lstrip()[:1] in ("[", "{"):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                pass
         if isinstance(value, dict):
             return [value] if value else []
         if isinstance(value, (list, tuple)):
             return [item for item in value if isinstance(item, dict) and item]
+        if value:
+            log.warning("%r is not a dict or a list of dicts; it is not written", value)
         return []
 
     def _add_contact_to_graph(self, subject, predicate, contact):

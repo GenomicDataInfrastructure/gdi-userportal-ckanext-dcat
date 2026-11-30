@@ -37,7 +37,7 @@ Repeated values are written as repeated triples, not as an `rdf:List`.
 | `quality_annotation` | `dqv:hasQualityAnnotation` | list of `body`, `target`, `motivated_by` | An `oa:Annotation` with `oa:hasBody`, `oa:hasTarget`, `oa:motivatedBy`. Parsing keeps an annotation only when its body and target are `http(s)` IRIs. | The node is typed `dqv:QualityCertificate`, the range R8 requires. |
 | `retention_period` | `healthdcatap:retentionPeriod` | list of `start`, `end` | A `dct:PeriodOfTime` with `dcat:startDate` and `dcat:endDate`. A distribution carries its own, as `resources[].retention_period`. | Same. |
 | `hdab` | `healthdcatap:hdab` | list of agents | See agents below. | See agents below. |
-| `trusted_data_holder` | `healthdcatap:trustedDataHolder` | boolean | Read and written. | Not an R8 property: not read, and the R8 pack has no field for it. |
+| `trusted_data_holder` | `healthdcatap:trustedDataHolder` | boolean | Read and written. | Not an R8 property: neither read nor written, and the R8 pack has no field for it. |
 | `dataset_status` | `adms:status` | choice | Read and written by the `euro_dcat_ap_nl` profile, which is in the `gdi_current` chain. | Not part of the R8 chain, and the R8 pack has no field for it. |
 
 Fields only R8 has (`healthdcat_r8` pack):
@@ -45,16 +45,16 @@ Fields only R8 has (`healthdcat_r8` pack):
 | CKAN field | RDF property | Stored as | Notes |
 |---|---|---|---|
 | `alternative_title` | `dct:alternative` | list of text | |
-| `has_structured_data` | `healthdcatap:hasStructuredData` | boolean | Written as `xsd:boolean`. R8 asks for variables when it is true; that is not checked. |
+| `has_structured_data` | `healthdcatap:hasStructuredData` | boolean | Written as `xsd:boolean`. A value that is not a boolean (`true`, `false`, `1`, `0`) is neither read nor written, with a warning. R8 asks for variables when it is true; that is not checked. |
 | `variables` | `healthdcatap:hasVariables` | nested list | A `csvw:TableGroup` (`dct:title`) holding `csvw:Table`s (`dct:title`, `dcat:keyword`, `csvw:url`) holding `csvw:Column`s (`csvw:name`, `csvw:title`, `dct:description`, `csvw:datatype`, `csvw:propertyUrl`). |
-| `custodian` | `geodcatap:custodian` | agent | Same agent shape as `hdab`; the first value is written. |
-| `hdab_coordinator` | `healthdcatap:hdabCoordinator` | agent | Same agent shape as `hdab`; the first value is written. |
+| `custodian` | `geodcatap:custodian` | agent | Same agent shape as `hdab`; R8 allows one, so all values are read and only the first is written, with a warning. |
+| `hdab_coordinator` | `healthdcatap:hdabCoordinator` | agent | Same agent shape as `hdab`; R8 allows one, so all values are read and only the first is written, with a warning. |
 | `related_resource` | `dct:relation` | list | In every profile this is also kept as a free extra by the shared DCAT-AP code; R8 makes it a schema field. |
 | `source` | `dct:source` | list | As `related_resource`, for `dct:source`. |
 | `resources[].access_services[].documentation` | `foaf:page` on the `dcat:DataService` | list of IRIs | |
-| `qualified_attribution` | `prov:qualifiedAttribution` | list of `agent`, `role` | A `prov:Attribution` with one `prov:agent` and one `dcat:hadRole`. | `role` is a list (R8 allows one or more), written by the R8 profile itself; a schema that holds one role keeps the first, with a warning. |
-| `qualified_relation` | `dcat:qualifiedRelation` | list of `uri`, `relation`, `role` | A `dcat:Relationship` with one `dct:relation` and one `dcat:hadRole`. | `relation` and `role` are lists (R8 allows one or more of each), sorted when read. A schema that holds one value keeps the first, with a warning. |
-| `resources[].checksum` | `spdx:checksum` on the `dcat:Distribution` | list of one: `algorithm`, `checksum_value` | A `spdx:Checksum` with one `spdx:algorithm` (an SPDX `checksumAlgorithm_*` IRI) and one `spdx:checksumValue`, written as lower case `xsd:hexBinary`. A value that is not hexadecimal is dropped with a warning. A schema with the plain fields `hash` and `hash_algorithm` (the `gdi_current` one) keeps them and has no `checksum`. |
+| `qualified_attribution` | `prov:qualifiedAttribution` | list of `agent`, `role` | A `prov:Attribution` with one `prov:agent` and one `dcat:hadRole`. In R8 `role` is a list (R8 allows one or more), written by the R8 profile itself; a schema that holds one role keeps the first, with a warning. |
+| `qualified_relation` | `dcat:qualifiedRelation` | list of `uri`, `relation`, `role` | A `dcat:Relationship` with one `dct:relation` and one `dcat:hadRole`. In R8 `relation` and `role` are lists (R8 allows one or more of each), sorted when read. A schema that holds one value keeps the first, with a warning. |
+| `resources[].checksum` | `spdx:checksum` on the `dcat:Distribution` | list of one: `algorithm`, `checksum_value` | A `spdx:Checksum` with one `spdx:algorithm` (an SPDX `checksumAlgorithm_*` IRI) and one `spdx:checksumValue`, written as lower case `xsd:hexBinary`. A value that only has another notation (`sha256:AB12`, `AB:12`) is read as lower case hex. A value that is not hexadecimal is kept as it is when read, with a warning, and the checksum is not written. R8 allows one checksum: when there are more, the first is written and a warning says so. A schema with the plain fields `hash` and `hash_algorithm` (the `gdi_current` one) keeps them and has no `checksum`. |
 | `resources[].has_policy` | `odrl:hasPolicy` on the `dcat:Distribution` | IRI | At most one. The policy itself (its permissions and prohibitions) is not modelled: a policy that is a blank node is dropped with a warning, and a value that is not an IRI is not written. |
 
 ### Agents
@@ -67,23 +67,26 @@ Fields only R8 has (`healthdcat_r8` pack):
   (`cv:email`), the contact page (`cv:contactPage`), the telephone (`cv:telephone`) and the opening
   hours (`cv:openingHours`, `cv:specialOpeningHoursSpecification`, as `time:TemporalEntity`, each
   with a `dct:description` in every language and one or more `cv:frequency`, a list). The
-  publisher note is written as `dct:description`. The email, the contact page and the telephone are
+  publisher note is written as `dct:description`: R8 allows one, so the one in the default language is written (else the first by language), with a warning when there are more. The email, the contact page and the telephone are
   `0..n` on a contact point, so `email`, `url` and `telephone` are lists and every value is read and
   written (sorted, so a re-parse is stable). The flat terms of the other profile are still read, for
   agents that carry them, and are not written. When R8 gives an agent several contact points only the
   first is read, with a warning. A schema that holds one value in these subfields (the `gdi_current`
-  agent) gets the first value, with a warning.
+  agent) gets the first value, with a warning. A contact point that has neither an email nor a contact page, and opening hours without a
+  description, are written with a warning: R8 requires them.
 
 The subfields R8 adds to the contact point (`telephone`, `opening_hours`, `special_opening_hours`)
 exist in the schema only when `healthdcat_r8` decides the shared agent fields; see the pack order in
-the `profile_packs/README.md` of `ckanext-gdi-userportal`. A parsed value for a subfield the loaded schema lacks is dropped.
+the `profile_packs/README.md` of `ckanext-gdi-userportal`. A parsed value for a subfield the loaded schema lacks is dropped, with a warning.
 
 ### Vocabulary IRIs (R8)
 
 R8 requires concepts from the HealthDCAT-AP vocabularies under
 `https://hdeu-dcat.data.health.europa.eu/resource/authority/`. The R8 profile writes a bare code as
-the IRI in its vocabulary and leaves a value that is already an IRI (a Wikidata or ADMS one, for
-example) as it is. There is no crosswalk from those to the new vocabularies.
+the IRI in its vocabulary only when it is one of the codes of that vocabulary: the lists are closed and kept in
+`ckanext/dcat/profiles/r8_authority_codes.py`. A value that merely looks like a code (an acronym, a version number, a
+word that is not in the list) stays text. A value that is already an IRI (a Wikidata or ADMS one, for
+example) is left as it is. There is no crosswalk from those to the new vocabularies.
 
 | CKAN field | Vocabulary |
 |---|---|
@@ -99,7 +102,7 @@ example) as it is. There is no crosswalk from those to the new vocabularies.
 R8 allows several values for `dcat_type` (`dct:type`) and the landing page (`url`,
 `dcat:landingPage`), and the R8 pack makes both lists: the profile reads every value, sorted, and
 writes all of them. A schema that holds one value in them (`gdi_current` listed first) keeps the
-first, with a warning. `identifier` stays single-valued (ADR 0001, Q3): the first value is kept and a
+first, with a warning that names the kept and the dropped values. "First" is the first by text, so it is the same on every harvest, whatever the order of the source. `identifier` stays single-valued (ADR 0001, Q3): the first value is kept and a
 warning logged.
 
 The same goes for the properties of a distribution that R8 gives `0..*`: the access URL

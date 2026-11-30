@@ -4,6 +4,7 @@ so do the repeating subfields of the schema. Serializing them used to raise
 ``AttributeError: 'list' object has no attribute 'get'`` and failed the whole dataset.
 """
 import json
+import logging
 
 import pytest
 from rdflib import RDF, Graph, URIRef
@@ -72,3 +73,28 @@ def test_an_empty_contact_or_publisher_writes_nothing(empty):
 
     assert not list(graph.objects(SERVICE, DCAT.contactPoint))
     assert not list(graph.objects(SERVICE, DCT.publisher))
+
+
+@pytest.fixture(autouse=True)
+def _dcat_loggers_enabled():
+    """Keep the ckanext.dcat loggers on for caplog: the CKAN pytest plugin disables them when it loads test.ini."""
+    for name, logger in logging.root.manager.loggerDict.items():
+        if name.startswith("ckanext.dcat") and isinstance(logger, logging.Logger):
+            logger.disabled = False
+
+
+def test_a_contact_given_as_a_json_string_is_serialized():
+    graph = _serialize(contact=json.dumps([CONTACT]))
+
+    (contact_ref,) = graph.objects(SERVICE, DCAT.contactPoint)
+    assert list(graph.objects(contact_ref, VCARD.hasURL)) == [URIRef("https://example.org/desk")]
+
+
+@pytest.mark.parametrize("junk", ["Service desk", 42, "[oops"])
+def test_a_contact_that_cannot_be_read_gives_a_warning_and_is_not_written(junk, caplog):
+    with caplog.at_level(logging.WARNING):
+        graph = _serialize(contact=junk, publisher=junk)
+
+    assert not list(graph.objects(SERVICE, DCAT.contactPoint))
+    assert not list(graph.objects(SERVICE, DCT.publisher))
+    assert any("not a dict or a list of dicts" in r.getMessage() for r in caplog.records)

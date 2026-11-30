@@ -295,7 +295,7 @@ class TestSingleValuedFields:
         with caplog.at_level(logging.WARNING):
             dataset = parse(PREFIXES + '<http://example.org/dataset> a dcat:Dataset ; dct:identifier "a", "b" .')
 
-        assert dataset["identifier"] in ("a", "b")
+        assert dataset["identifier"] == "a"
         assert any("identifier" in r.getMessage() and "only the first is kept" in r.getMessage() for r in caplog.records)
 
     def test_several_types_give_a_warning(self, caplog):
@@ -395,7 +395,7 @@ class TestHealthAgents:
                 '<http://example.org/a> a foaf:Agent ; foaf:name "A" ; cv:contactPoint [ cv:email "a@example.org" ] , [ cv:email "b@example.org" ] .'
             )
 
-        assert dataset["hdab"][0]["email"] in (["a@example.org"], ["b@example.org"])
+        assert dataset["hdab"][0]["email"] == ["a@example.org"]
         assert any("cv:contactPoint" in r.getMessage() for r in caplog.records)
 
     AGENT = {
@@ -500,20 +500,25 @@ class TestHealthAgents:
 
 
 class TestPublisherNote:
-    def test_the_note_is_written_on_dct_description_for_every_language(self):
-        graph = serialize(
-            {"publisher": [{"uri": "http://example.org/p", "name": "P", "email": "p@example.org",
-                            "publisher_note": {"en": "Maintained quarterly", "nl": "Elk kwartaal"}}]}
-        )
+    def test_the_note_is_written_on_dct_description_in_the_default_language(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            graph = serialize(
+                {"publisher": [{"uri": "http://example.org/p", "name": "P", "email": "p@example.org",
+                                "publisher_note": {"nl": "Elk kwartaal", "en": "Maintained quarterly"}}]}
+            )
 
         (publisher,) = values(graph, DCT.publisher)
-        assert values(graph, DCT.description, publisher) == [
-            Literal("Elk kwartaal", lang="nl"),
-            Literal("Maintained quarterly", lang="en"),
-        ] or sorted(values(graph, DCT.description, publisher), key=str) == sorted(
-            [Literal("Maintained quarterly", lang="en"), Literal("Elk kwartaal", lang="nl")], key=str
-        )
+        assert values(graph, DCT.description, publisher) == [Literal("Maintained quarterly", lang="en")]
         assert values(graph, HEALTHDCATAP.publisherNote, publisher) == []
+        assert any("publisher note" in r.getMessage() and "one dct:description" in r.getMessage() for r in caplog.records)
+
+    def test_a_note_in_one_language_is_written_without_a_warning(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            graph = serialize({"publisher": [{"uri": "http://example.org/p", "name": "P", "publisher_note": {"nl": "Elk kwartaal"}}]})
+
+        (publisher,) = values(graph, DCT.publisher)
+        assert values(graph, DCT.description, publisher) == [Literal("Elk kwartaal", lang="nl")]
+        assert not caplog.records
 
     def test_the_health_dcat_ap_profile_writes_the_legacy_predicate(self):
         graph = serialize(
@@ -1134,16 +1139,16 @@ class TestDistributionKeys:
 
         assert resource["retention_period"]
 
-    def test_the_link_to_the_distribution_node_is_not_kept(self):
+    def test_the_link_to_the_distribution_node_is_kept_for_a_profile_chained_after_this_one(self):
         (resource,) = parse(POLICY_TTL % "dct:title \"d\"")["resources"]
 
-        assert "distribution_ref" not in resource
+        assert resource["distribution_ref"] == str(DIST)
 
-    def test_the_policy_is_read_before_the_link_is_dropped(self):
+    def test_the_policy_is_read_and_the_link_is_kept(self):
         (resource,) = parse(POLICY_TTL % "odrl:hasPolicy <http://example.org/policy>")["resources"]
 
         assert resource["has_policy"] == "http://example.org/policy"
-        assert "distribution_ref" not in resource
+        assert resource["distribution_ref"] == str(DIST)
 
     def test_a_retention_period_of_a_resource_is_not_serialized(self):
         resource = {"id": "r1", "uri": str(DIST), "retention_period": [{"start": "2020-01-01", "end": "2030-01-01"}]}
@@ -1765,12 +1770,12 @@ class TestChecksumEntity:
 
         assert not {"checksum", "hash", "hash_algorithm"} & set(resource)
 
-    def test_a_value_that_is_not_hexadecimal_is_dropped_with_a_warning(self, caplog):
+    def test_a_value_that_is_not_hexadecimal_is_kept_with_a_warning(self, caplog):
         ttl = CHECKSUM_TTL.replace('"ABC123"^^xsd:hexBinary', '"not hex"')
         with caplog.at_level(logging.WARNING):
             (resource,) = parse(ttl, schema=checksum_schema())["resources"]
 
-        assert resource["checksum"] == [{"algorithm": str(SHA256)}]
+        assert resource["checksum"] == [{"algorithm": str(SHA256), "checksum_value": "not hex"}]
         assert any("not hexadecimal" in record.getMessage() for record in caplog.records)
 
     def test_the_entity_is_written_as_an_spdx_checksum_with_a_lower_case_hex_binary(self):
@@ -1896,3 +1901,379 @@ class TestDataServiceTextsPerLanguage:
         (service,) = services_of(again["resources"][0])
         assert service["title"] == {"en": "Query API", "nl": "Bevragings-API"}
         assert service["description"] == {"en": "Queries the cohort", "nl": "Bevraagt het cohort"}
+
+
+class TestTheFirstValueIsStable:
+    """Where the loaded schema holds one value, the first by text is kept: not the first of the graph."""
+
+    @pytest.mark.parametrize("order", ['"b", "a"', '"a", "b"'])
+    def test_the_same_identifier_is_kept_whatever_the_order_of_the_source(self, order, caplog):
+        with caplog.at_level(logging.WARNING):
+            dataset = parse(PREFIXES + f"<http://example.org/dataset> a dcat:Dataset ; dct:identifier {order} .")
+
+        assert dataset["identifier"] == "a"
+        message = next(r.getMessage() for r in caplog.records if "identifier" in r.getMessage())
+        assert "'a'" in message and "'b'" in message
+
+    @pytest.mark.parametrize("order", ["<http://example.org/p2>, <http://example.org/p1>", "<http://example.org/p1>, <http://example.org/p2>"])
+    def test_the_same_landing_page_is_kept(self, order):
+        dataset = parse(PREFIXES + f"<http://example.org/dataset> a dcat:Dataset ; dcat:landingPage {order} .")
+
+        assert dataset["url"] == "http://example.org/p1"
+
+    @pytest.mark.parametrize("order", ["<http://example.org/b>, <http://example.org/a>", "<http://example.org/a>, <http://example.org/b>"])
+    def test_the_same_access_url_of_a_distribution_is_kept(self, order):
+        (resource,) = parse(POLICY_TTL % f"dcat:accessURL {order}")["resources"]
+
+        assert resource["access_url"] == "http://example.org/a"
+
+    @pytest.mark.parametrize("order", ['"b", "a"', '"a", "b"'])
+    def test_the_same_contact_point_is_read(self, order):
+        points = " , ".join(f'[ cv:email {email} ]' for email in order.split(", "))
+        dataset = parse(
+            AGENT_PREFIXES
+            + '<http://example.org/dataset> a dcat:Dataset ; healthdcatap:hdab <http://example.org/a> . '
+            f'<http://example.org/a> a foaf:Agent ; foaf:name "A" ; cv:contactPoint {points} .'
+        )
+
+        assert dataset["hdab"][0]["email"] == ["a"]
+
+    def test_the_same_contact_page_of_a_table_is_read(self):
+        graph = Graph().parse(
+            data=PREFIXES
+            + '@prefix csvw: <http://www.w3.org/ns/csvw#> . <http://example.org/dataset> healthdcatap:hasVariables [ csvw:table '
+            '[ csvw:url <http://example.org/t2> , <http://example.org/t1> ] ] .',
+            format="turtle",
+        )
+
+        (group,) = _profile(graph).parse_dataset({"extras": []}, DATASET)["variables"]
+
+        assert group["tables"][0]["url"] == "http://example.org/t1"
+
+
+class TestSeveralAgentsWhereR8AllowsOne:
+    CUSTODIANS = AGENT_PREFIXES + """
+<http://example.org/dataset> a dcat:Dataset ; geodcatap:custodian <http://example.org/c1> , <http://example.org/c2> .
+<http://example.org/c1> a foaf:Agent ; foaf:name "C1" .
+<http://example.org/c2> a foaf:Agent ; foaf:name "C2" .
+"""
+
+    def test_parsing_says_that_only_the_first_is_written(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            assert len(parse(self.CUSTODIANS)["custodian"]) == 2
+
+        assert any("2 custodian agents" in r.getMessage() for r in caplog.records)
+
+    def test_writing_says_which_are_dropped(self, caplog):
+        agents = [{"uri": "http://example.org/c1", "name": "C1"}, {"uri": "http://example.org/c2", "name": "C2"}]
+        with caplog.at_level(logging.WARNING):
+            graph = serialize({"custodian": agents})
+
+        assert values(graph, GEODCATAP.custodian) == [URIRef("http://example.org/c1")]
+        assert any("2 custodian agents" in r.getMessage() and "only the first is written" in r.getMessage() for r in caplog.records)
+
+    def test_one_agent_gives_no_warning(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            serialize({"custodian": [{"uri": "http://example.org/c1", "name": "C1"}]})
+
+        assert not caplog.records
+
+
+class TestHasStructuredData:
+    TTL = PREFIXES + '<http://example.org/dataset> a dcat:Dataset ; healthdcatap:hasStructuredData "%s" .'
+
+    @pytest.mark.parametrize("text, expected", [("true", True), ("1", True), ("false", False), ("0", False), (" TRUE ", True)])
+    def test_a_boolean_is_read(self, text, expected):
+        assert parse(self.TTL % text)["has_structured_data"] is expected
+
+    @pytest.mark.parametrize("text", ["yes", "maybe"])
+    def test_a_value_that_is_not_a_boolean_is_not_read_and_says_so(self, text, caplog):
+        with caplog.at_level(logging.WARNING):
+            dataset = parse(self.TTL % text)
+
+        assert "has_structured_data" not in dataset
+        assert any("not a boolean" in r.getMessage() and text in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.parametrize("value, expected", [(True, "true"), ("true", "true"), ("0", "false"), (False, "false")])
+    def test_a_boolean_is_written(self, value, expected):
+        graph = serialize({"has_structured_data": value})
+
+        (written,) = values(graph, HEALTHDCATAP.hasStructuredData)
+        assert str(written) == expected and written.datatype == XSD.boolean
+
+    @pytest.mark.parametrize("value", ["yes", "unknown"])
+    def test_a_value_that_is_not_a_boolean_is_not_written_as_false(self, value, caplog):
+        with caplog.at_level(logging.WARNING):
+            graph = serialize({"has_structured_data": value})
+
+        assert values(graph, HEALTHDCATAP.hasStructuredData) == []
+        assert any("not a boolean" in r.getMessage() for r in caplog.records)
+
+
+class TestTrustedDataHolderIsNotWritten:
+    def test_a_dataset_that_carries_it_does_not_export_it(self):
+        graph = serialize({"trusted_data_holder": True})
+
+        assert values(graph, HEALTHDCATAP.trustedDataHolder) == []
+
+    def test_the_health_dcat_ap_profile_still_writes_it(self):
+        graph = serialize({"trusted_data_holder": True}, EuropeanHealthDCATAPProfile)
+
+        assert values(graph, HEALTHDCATAP.trustedDataHolder) == [Literal(True)]
+
+
+class TestIrisFromCkanValuesAreCleaned:
+    SCHEMA_WITH_LISTS = {
+        **SCHEMA,
+        "resource_fields": [
+            *SCHEMA["resource_fields"],
+            _field("access_url", preset="multiple_text", validators="ignore_missing scheming_multiple_text"),
+            _field("download_url", preset="multiple_text", validators="ignore_missing scheming_multiple_text"),
+        ],
+    }
+
+    def test_an_access_url_with_a_space_is_written_once_and_encoded(self):
+        resource = {"id": "r1", "uri": str(DIST), "access_url": ["https://example.org/a b"]}
+
+        graph = serialize({"resources": [resource]}, schema=self.SCHEMA_WITH_LISTS)
+
+        assert values(graph, DCAT.accessURL, DIST) == [URIRef("https://example.org/a%20b")]
+
+    def test_the_second_download_url_is_encoded_too(self):
+        resource = {"id": "r1", "uri": str(DIST), "download_url": ["https://example.org/a", "https://example.org/b c"]}
+
+        graph = serialize({"resources": [resource]}, schema=self.SCHEMA_WITH_LISTS)
+
+        assert values(graph, DCAT.downloadURL, DIST) == [URIRef("https://example.org/a"), URIRef("https://example.org/b%20c")]
+
+    def test_a_contact_page_with_a_space_is_encoded(self):
+        graph = serialize({"hdab": [{"uri": "http://example.org/a", "name": "A", "url": ["https://example.org/a b"]}]})
+
+        (agent,) = values(graph, HEALTHDCATAP.hdab)
+        (contact_point,) = values(graph, CV.contactPoint, agent)
+        assert values(graph, CV.contactPage, contact_point) == [URIRef("https://example.org/a%20b")]
+
+    def test_the_graph_with_such_values_can_be_serialized(self):
+        resource = {"id": "r1", "uri": str(DIST), "access_url": ["https://example.org/a b"]}
+
+        graph = serialize({"resources": [resource]}, schema=self.SCHEMA_WITH_LISTS)
+
+        assert "a b" not in graph.serialize(format="turtle")
+
+
+class TestChecksumValues:
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ("ABC123", "abc123"),
+            (" ab12 ", "ab12"),
+            ("sha256:AB12", "ab12"),
+            ("AB:12:cd", "ab12cd"),
+            ("ab 12", "ab12"),
+        ],
+    )
+    def test_a_notation_is_normalised_without_losing_the_value(self, text, expected):
+        assert EuropeanHealthDCATAPR8Profile._normalise_checksum(text) == expected
+
+    @pytest.mark.parametrize("text", ["abc", "zz", "not hex", "c2hhMjU2", "ab:cdef01", "sha256:abc"])
+    def test_a_value_that_is_not_hexadecimal_is_not_normalised(self, text):
+        assert EuropeanHealthDCATAPR8Profile._normalise_checksum(text) is None
+
+    @pytest.mark.parametrize("text", ["sha256:AB12", "AB:12"])
+    def test_a_prefixed_or_colon_separated_value_is_kept_on_parse(self, text):
+        ttl = CHECKSUM_TTL.replace('"ABC123"^^xsd:hexBinary', f'"{text}"')
+
+        (resource,) = parse(ttl, schema=checksum_schema())["resources"]
+
+        assert resource["checksum"][0]["checksum_value"] == EuropeanHealthDCATAPR8Profile._normalise_checksum(text)
+
+    def test_an_odd_length_value_is_kept_as_it_is_with_a_warning(self, caplog):
+        ttl = CHECKSUM_TTL.replace('"ABC123"^^xsd:hexBinary', '"ABC12"')
+        with caplog.at_level(logging.WARNING):
+            (resource,) = parse(ttl, schema=checksum_schema())["resources"]
+
+        assert resource["checksum"][0]["checksum_value"] == "ABC12"
+        assert any("ABC12" in r.getMessage() for r in caplog.records)
+
+    def test_several_checksums_give_a_warning(self, caplog):
+        ttl = CHECKSUM_TTL.replace(
+            "spdx:checksum [", "spdx:checksum [ a spdx:Checksum ; spdx:checksumValue \"FF00\"^^xsd:hexBinary ] ,\n    [", 1
+        )
+        with caplog.at_level(logging.WARNING):
+            parse(ttl, schema=checksum_schema())
+
+        assert any("2 spdx:checksum" in r.getMessage() for r in caplog.records)
+
+    def test_several_checksums_are_not_written_silently(self, caplog):
+        resource = {
+            "id": "r1",
+            "uri": str(DIST),
+            "checksum": [{"algorithm": str(SHA256), "checksum_value": "ab12"}, {"algorithm": str(SHA256), "checksum_value": "cd34"}],
+        }
+        with caplog.at_level(logging.WARNING):
+            graph = serialize({"resources": [resource]}, schema=checksum_schema())
+
+        (checksum,) = values(graph, SPDX.checksum, DIST)
+        assert list(graph.objects(checksum, SPDX.checksumValue)) == [Literal("ab12", datatype=XSD.hexBinary)]
+        assert any("2 checksums" in r.getMessage() for r in caplog.records)
+
+    def test_a_prefixed_value_is_written_as_hex_binary(self):
+        resource = {"id": "r1", "uri": str(DIST), "checksum": [{"algorithm": str(SHA256), "checksum_value": "sha256:AB12"}]}
+
+        graph = serialize({"resources": [resource]}, schema=checksum_schema())
+
+        (checksum,) = values(graph, SPDX.checksum, DIST)
+        assert list(graph.objects(checksum, SPDX.checksumValue)) == [Literal("ab12", datatype=XSD.hexBinary)]
+
+
+class TestRightsThatCannotBeWritten:
+    RIGHTS_SCHEMA = {
+        **SCHEMA,
+        "resource_fields": [
+            *SCHEMA["resource_fields"],
+            _field("rights", repeating_subfields=[_field("uri"), _field("label_translated")]),
+        ],
+    }
+
+    def _write(self, rights, caplog):
+        resource = {"id": "r1", "uri": str(DIST), "rights": rights}
+        with caplog.at_level(logging.WARNING):
+            return serialize({"resources": [resource]}, schema=self.RIGHTS_SCHEMA)
+
+    def test_labels_that_are_not_json_give_a_warning(self, caplog):
+        graph = self._write([{"uri": "http://example.org/r", "label_translated": "{not json"}], caplog)
+
+        assert values(graph, DCT.rights, DIST) == [URIRef("http://example.org/r")]
+        assert any("not JSON" in r.getMessage() for r in caplog.records)
+
+    def test_a_uri_that_is_not_an_iri_gives_a_warning_and_the_labels_are_kept(self, caplog):
+        graph = self._write([{"uri": "no scheme", "label_translated": {"en": "Open"}}], caplog)
+
+        (node,) = values(graph, DCT.rights, DIST)
+        assert isinstance(node, BNode)
+        assert values(graph, RDFS.label, node) == [Literal("Open", lang="en")]
+        assert any("not an IRI" in r.getMessage() for r in caplog.records)
+
+    def test_a_uri_that_is_not_an_iri_and_no_label_writes_nothing(self, caplog):
+        graph = self._write([{"uri": "no scheme"}], caplog)
+
+        assert values(graph, DCT.rights, DIST) == []
+        assert any("not an IRI" in r.getMessage() for r in caplog.records)
+
+
+class TestWhatTheSchemaHasNoSubfieldFor:
+    def test_a_dropped_contact_point_subfield_gives_a_warning(self, caplog):
+        narrow = {
+            **SCHEMA,
+            "dataset_fields": [
+                _field("hdab", repeating_subfields=_agent_subfields()) if f["field_name"] == "hdab" else f
+                for f in SCHEMA["dataset_fields"]
+            ],
+        }
+        with caplog.at_level(logging.WARNING):
+            (hdab,) = parse(HDAB_TTL, schema=narrow)["hdab"]
+
+        assert "telephone" not in hdab
+        messages = [r.getMessage() for r in caplog.records]
+        assert any("telephone" in m and "no such subfield" in m for m in messages)
+        assert any("opening_hours" in m for m in messages)
+
+    def test_dropped_documentation_of_a_data_service_gives_a_warning(self, caplog):
+        resource_fields = [_field("access_services", repeating_subfields=[_field("title")])]
+        schema = {**SCHEMA, "resource_fields": resource_fields}
+        ttl = POLICY_TTL % "dcat:accessService <http://example.org/service>"
+        ttl += ' <http://example.org/service> a dcat:DataService ; dct:title "S" ; foaf:page <http://example.org/doc> .'
+        ttl = ttl.replace("@prefix odrl", "@prefix foaf: <http://xmlns.com/foaf/0.1/> .\n@prefix odrl", 1)
+        with caplog.at_level(logging.WARNING):
+            parse(ttl, schema=schema)
+
+        assert any("documentation" in r.getMessage() and "no such subfield" in r.getMessage() for r in caplog.records)
+
+
+class TestBlankNodesInText:
+    def _multilingual(self, ttl):
+        graph = Graph().parse(data=PREFIXES + ttl, format="turtle")
+        return _profile(graph)._object_value_multilingual(DATASET, DCT.provenance)
+
+    def test_a_blank_node_without_text_gives_no_text(self):
+        texts = self._multilingual("<http://example.org/dataset> dct:provenance [ a dct:ProvenanceStatement ] .")
+
+        assert "".join(texts.values()) == ""
+
+    def test_a_blank_node_gives_its_description(self):
+        texts = self._multilingual('<http://example.org/dataset> dct:provenance [ dct:description "Collected yearly"@en ] .')
+
+        assert texts["en"] == "Collected yearly"
+
+    def test_a_literal_and_a_labelled_node_are_kept(self):
+        texts = self._multilingual(
+            '<http://example.org/dataset> dct:provenance "Plain"@en , [ <http://www.w3.org/2000/01/rdf-schema#label> "Labelled"@nl ] .'
+        )
+
+        assert texts["en"] == "Plain" and texts["nl"] == "Labelled"
+
+
+class TestJsonLikeValues:
+    @pytest.mark.parametrize("text", ["1e5", "true", "null", "false", "0", "12"])
+    def test_a_string_that_is_not_a_json_list_or_object_is_text(self, text):
+        assert EuropeanHealthDCATAPR8Profile._as_list(text) == [text]
+
+    def test_a_json_list_is_decoded(self):
+        assert EuropeanHealthDCATAPR8Profile._as_list('["a", "b"]') == ["a", "b"]
+
+    def test_a_blank_string_is_nothing(self):
+        assert EuropeanHealthDCATAPR8Profile._as_list("  ") == []
+
+    def test_a_malformed_json_list_is_kept_as_text(self):
+        assert EuropeanHealthDCATAPR8Profile._as_list("[oops") == ["[oops"]
+
+
+class TestAgentValuesThatAreBlank:
+    SINGLE = {
+        **SCHEMA,
+        "dataset_fields": [
+            _field("publisher", repeating_subfields=[_field("uri"), _field("name"), _field("url"), _field("email")])
+            if f["field_name"] == "publisher"
+            else f
+            for f in SCHEMA["dataset_fields"]
+        ],
+    }
+
+    def test_a_blank_homepage_does_not_crash_a_schema_with_one_url(self):
+        ttl = (
+            AGENT_PREFIXES
+            + '<http://example.org/dataset> a dcat:Dataset ; dct:publisher <http://example.org/a> . '
+            '<http://example.org/a> a foaf:Agent ; foaf:name "A" ; foaf:homepage "  " .'
+        )
+
+        (publisher,) = parse(ttl, schema=self.SINGLE)["publisher"]
+
+        assert not publisher.get("url")
+
+
+class TestShapesR8RejectsGiveAWarning:
+    def test_a_contact_point_with_only_a_telephone_is_written_with_a_warning(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            graph = serialize({"hdab": [{"uri": "http://example.org/a", "name": "A", "telephone": ["+32 2 555 0102"]}]})
+
+        (agent,) = values(graph, HEALTHDCATAP.hdab)
+        assert values(graph, CV.contactPoint, agent)
+        assert any("no email and no contact page" in r.getMessage() for r in caplog.records)
+
+    def test_opening_hours_without_a_description_give_a_warning(self, caplog):
+        agent = {
+            "uri": "http://example.org/a",
+            "name": "A",
+            "email": ["a@example.org"],
+            "opening_hours": [{"frequency": ["http://publications.europa.eu/resource/authority/frequency/DAILY"]}],
+        }
+        with caplog.at_level(logging.WARNING):
+            serialize({"hdab": [agent]})
+
+        assert any("no description" in r.getMessage() for r in caplog.records)
+
+    def test_a_complete_contact_point_gives_no_warning(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            serialize({"hdab": [{"uri": "http://example.org/a", "name": "A", "email": ["a@example.org"]}]})
+
+        assert not caplog.records
