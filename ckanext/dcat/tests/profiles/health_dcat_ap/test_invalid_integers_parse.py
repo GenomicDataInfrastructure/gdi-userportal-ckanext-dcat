@@ -22,7 +22,7 @@ PREFIXES = """
 """
 
 
-def _parse(body):
+def _parse(body, keep_invalid_values=True):
     turtle = f"""{PREFIXES}
 <http://example.org/dataset> a dcat:Dataset ;
     dct:title "Test dataset" ;
@@ -35,7 +35,9 @@ def _parse(body):
     graph.parse(data=turtle, format="turtle")
 
     with mock.patch.object(base, "get_action", lambda name: lambda ctx, data: schema):
-        return EuropeanHealthDCATAPProfile(graph).parse_dataset({"extras": []}, DATASET)
+        profile = EuropeanHealthDCATAPProfile(graph)
+        profile.keep_invalid_values = keep_invalid_values
+        return profile.parse_dataset({"extras": []}, DATASET)
 
 
 @pytest.mark.parametrize("key, predicate", [
@@ -69,3 +71,55 @@ def test_a_byte_size_that_is_a_number_is_an_integer():
     turtle = 'dcat:distribution [ a dcat:Distribution ; dcat:byteSize "2048" ]'
 
     assert _parse(turtle)["resources"][0]["size"] == 2048
+
+
+class TestOffByDefault:
+    """A parser that is not asked to keep invalid values leaves them out, as before."""
+
+    def test_a_value_that_is_not_a_number_is_left_out(self):
+        assert "number_of_records" not in _parse('healthdcatap:numberOfRecords "about 1000"', keep_invalid_values=False)
+
+    def test_a_byte_size_that_is_not_a_number_is_left_out(self):
+        turtle = 'dcat:distribution [ a dcat:Distribution ; dcat:byteSize "large" ]'
+
+        assert "size" not in _parse(turtle, keep_invalid_values=False)["resources"][0]
+
+    def test_a_number_is_still_an_integer(self):
+        assert _parse('healthdcatap:numberOfRecords "1000"', keep_invalid_values=False)["number_of_records"] == 1000
+
+    def test_the_profile_default_is_off(self):
+        assert EuropeanHealthDCATAPProfile.keep_invalid_values is False
+
+
+class TestTheParserHandsTheFlagToItsProfiles:
+    class Recorder:
+        flags = []
+
+        def __init__(self, graph, dataset_type="dataset", compatibility_mode=False):
+            pass
+
+        def parse_dataset(self, dataset_dict, dataset_ref):
+            self.flags.append(self.keep_invalid_values)
+            return dataset_dict
+
+    @pytest.mark.parametrize("flag", [True, False])
+    def test_datasets_and_series(self, flag):
+        from ckanext.dcat.processors import RDFParser
+
+        parser = RDFParser(profiles=["euro_dcat_ap_3"], keep_invalid_values=flag)
+        parser._profiles = [self.Recorder]
+        parser.parse(
+            "@prefix dcat: <http://www.w3.org/ns/dcat#> . <http://e/d> a dcat:Dataset . <http://e/s> a dcat:DatasetSeries .",
+            _format="turtle",
+        )
+        self.Recorder.flags = []
+
+        list(parser.datasets())
+        list(parser.dataset_series())
+
+        assert self.Recorder.flags == [flag, flag]
+
+    def test_the_parser_default_is_off(self):
+        from ckanext.dcat.processors import RDFParser
+
+        assert RDFParser(profiles=["euro_dcat_ap_3"]).keep_invalid_values is False

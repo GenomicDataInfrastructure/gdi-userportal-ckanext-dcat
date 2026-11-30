@@ -36,7 +36,8 @@ SUPPORTED_PAGINATION_COLLECTION_DESIGNS = [HYDRA.PartialCollectionView, HYDRA.Pa
 
 class RDFProcessor(object):
 
-    def __init__(self, profiles=None, dataset_type='dataset', compatibility_mode=False):
+    def __init__(self, profiles=None, dataset_type='dataset', compatibility_mode=False,
+                 keep_invalid_values=False):
         '''
         Creates a parser or serializer instance
 
@@ -50,7 +51,12 @@ class RDFProcessor(object):
         (eg adding the `dcat_` prefix or storing comma separated lists instead
         of JSON dumps).
 
+        With ``keep_invalid_values`` a parser keeps a value that is not an integer where one is
+        expected, so that the schema rejects it and a harvester can report it (see
+        ckanext.dcat.harvesters.invalid_values). Off by default: such a value is then left out.
+
         '''
+        self.keep_invalid_values = keep_invalid_values
         if not profiles:
             profiles = config.get(RDF_PROFILES_CONFIG_OPTION, None)
             if profiles:
@@ -210,6 +216,7 @@ class RDFParser(RDFProcessor):
                     dataset_type=self.dataset_type,
                     compatibility_mode=self.compatibility_mode
                 )
+                profile.keep_invalid_values = self.keep_invalid_values
                 dataset_dict = profile.parse_dataset(dataset_dict, dataset_ref)
 
             # Add in_series if present in RDF and mapped
@@ -246,6 +253,7 @@ class RDFParser(RDFProcessor):
                     dataset_type=self.dataset_type,
                     compatibility_mode=self.compatibility_mode
                 )
+                profile.keep_invalid_values = self.keep_invalid_values
                 dataset_dict = profile.parse_dataset(dataset_dict, dataset_ref)
 
             yield dataset_dict
