@@ -37,6 +37,38 @@ When serializing, your Catalog will expose the harvested Catalog using the `dct:
      ...
 
 
+### Datasets of a source
+
+Each harvest source owns its datasets and dataset series. The harvester finds the dataset of a `guid` through the
+harvest objects of that source, so two sources that publish the same dataset URI each keep their own dataset and
+neither overwrites the other. A dataset that has the `guid` as an extra but that no harvest source imported (the source
+was deleted and created again, or the dataset was made by hand) is adopted by the first source that harvests the
+guid, instead of being created a second time. A dataset that another source imported is never taken over.
+
+### Values CKAN rejects
+
+A value that the dataset schema does not accept, for example a number of records that is not an integer, does not
+fail the whole dataset. The harvester imports the dataset without that value and saves one error on the harvest object
+that names each value it left out and what CKAN said about it (it starts with "Warning: imported without the invalid
+value"). Of a list of values only the items that the message quotes are left out, when it quotes any; if the dataset does
+not validate then, the whole list is left out. A value of a required field (`name`, `title`, `owner_org`) is never
+dropped: the dataset is then rejected as before.
+
+ckanext-harvest has no warning level, so such a dataset is imported but counts as one with an error in the status of
+the job and in the error emails.
+
+A parser keeps a value that is not an integer only when it is created with `RDFParser(keep_invalid_values=True)`, as the
+RDF harvester does. Any other caller gets the value left out, as before. A harvester of your own that imports through
+[`call_dropping_invalid_values`](https://github.com/ckan/ckanext-dcat/blob/master/ckanext/dcat/harvesters/invalid_values.py)
+should create its parser that way.
+
+### Upgrading
+
+- A source whose config has a `profile` key that was ignored before (the harvester always used the default profiles)
+  is now parsed with that chain. Remove the key, or use `metadata_profile`, if that is not what you want.
+- A source that names a metadata profile or RDF profiles that are not enabled or not installed fails its job with a
+  gather error. It is not parsed with another profile.
+
 ### Extending the RDF harvester
 
 The DCAT RDF harvester has plugin hooks that allow to modify its behaviour from other extensions. These can be used by extensions implementing

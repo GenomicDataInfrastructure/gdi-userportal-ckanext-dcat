@@ -20,6 +20,7 @@ from ckanext.dcat.metadata_profiles import (
     installed_rdf_profiles,
     resolve_source_profile,
 )
+from ckanext.dcat.exceptions import RDFProfileException
 from ckanext.dcat.processors import RDFParserException, RDFParser
 from ckanext.dcat.interfaces import IDCATRDFHarvester
 
@@ -156,16 +157,30 @@ class DCATRDFHarvester(DCATHarvester):
 
         return source_config
 
-    def _source_rdf_profiles(self, harvest_job):
+    def _source_config(self, harvest_job):
+        '''The config of the harvest source as a dict. Raises MetadataProfileError when it is not a JSON object.'''
+        if not harvest_job.source.config:
+            return {}
+        try:
+            source_config = json.loads(harvest_job.source.config)
+        except ValueError as e:
+            raise MetadataProfileError('The config of the harvest source is not valid JSON: %s' % e)
+        if not isinstance(source_config, dict):
+            raise MetadataProfileError('The config of the harvest source must be a JSON object')
+        return source_config
+
+    def _source_rdf_profiles(self, harvest_job, source_config=None):
         '''
         The RDF profile chain the source is parsed with: the one of its 'metadata_profile' (or its raw
         'profile' chain), else the one of the deployment's main profile.
 
         Raises MetadataProfileError, with no fallback to the main profile: that would change the shape
-        of the data unnoticed.
+        of the data unnoticed. The chain is checked against the installed RDF profiles too, so one that
+        is not installed is reported here and does not fail later in the parser.
         '''
-        source_config = json.loads(harvest_job.source.config) if harvest_job.source.config else {}
-        resolved = resolve_source_profile(source_config, p.toolkit.config)
+        if source_config is None:
+            source_config = self._source_config(harvest_job)
+        resolved = resolve_source_profile(source_config, p.toolkit.config, installed_rdf_profiles())
         log.info('Harvest source %s is parsed with metadata profile %s (RDF profiles: %s)',
                  harvest_job.source.id, resolved.name or '-', ' '.join(resolved.rdf_profiles))
         return resolved.rdf_profiles
@@ -174,12 +189,10 @@ class DCATRDFHarvester(DCATHarvester):
 
         log.debug('In DCATRDFHarvester gather_stage')
 
-        rdf_format = None
-        if harvest_job.source.config:
-            rdf_format = json.loads(harvest_job.source.config).get("rdf_format")
-
         try:
-            rdf_profiles = self._source_rdf_profiles(harvest_job)
+            source_config = self._source_config(harvest_job)
+            rdf_format = source_config.get("rdf_format")
+            rdf_profiles = self._source_rdf_profiles(harvest_job, source_config)
         except MetadataProfileError as e:
             # A raise here would crash the consumer, so report it on the job and harvest nothing
             self._save_gather_error(
@@ -231,7 +244,13 @@ class DCATRDFHarvester(DCATHarvester):
             if not content:
                 return []
 
-            parser = RDFParser(profiles=rdf_profiles or None)
+            try:
+                # Values CKAN rejects are kept by the parser, so import_stage can leave them out and report them
+                parser = RDFParser(profiles=rdf_profiles or None, keep_invalid_values=True)
+            except RDFProfileException as e:
+                # Raised here it would crash the consumer: report it on the job and harvest nothing
+                self._save_gather_error('Harvest source %s: %s' % (harvest_job.source.id, e), harvest_job)
+                return []
 
             try:
                 parser.parse(content, _format=rdf_format)
@@ -353,7 +372,10 @@ class DCATRDFHarvester(DCATHarvester):
             p.toolkit.get_action('package_show')({}, {'id': existing.id}) if existing else None
         )
 
-        import_warning = None
+        def report_dropped_values(warning):
+            # Saved as soon as the dataset is stored, so it is kept when a later step of the import fails
+            if warning:
+                self._save_object_error(warning, harvest_object, 'Import')
 
         def save_reference(defer_constraints=False):
             # Save reference to the package on the object
@@ -406,7 +428,7 @@ class DCATRDFHarvester(DCATHarvester):
                         _, warning = call_dropping_invalid_values(
                             p.toolkit.get_action('package_update'), context, dataset, before_retry=redo_bookkeeping
                         )
-                        import_warning = warning
+                        report_dropped_values(warning)
                     else:
                         log.info('Ignoring dataset %s' % existing_dataset['name'])
                         return 'unchanged'
@@ -451,7 +473,7 @@ class DCATRDFHarvester(DCATHarvester):
                             dataset,
                             before_retry=lambda: redo_bookkeeping(defer_constraints=True)
                         )
-                        import_warning = warning
+                        report_dropped_values(warning)
                     else:
                         log.info('Ignoring dataset %s' % name)
                         return 'unchanged'
@@ -475,9 +497,6 @@ class DCATRDFHarvester(DCATHarvester):
         finally:
             model.Session.commit()
 
-        if import_warning:
-            self._save_object_error(import_warning, harvest_object, 'Import')
-
         return True
 
     def _find_existing_package(self, guid, source_id, is_series=False):
@@ -499,7 +518,28 @@ class DCATRDFHarvester(DCATHarvester):
         else:
             packages = packages.filter(model.Package.type != 'dataset_series')
 
-        return packages.first()
+        existing = packages.first()
+        if existing:
+            return existing
+
+        # A dataset that has the guid but that no harvest source imported (the source was deleted and
+        # created again, or the datasets were made by hand): adopt it instead of creating a duplicate.
+        # One that another source imported is never taken over.
+        owned = model.Session.query(HarvestObject.package_id).filter(HarvestObject.package_id.isnot(None))
+        orphans = model.Session.query(model.Package).\
+            join(model.PackageExtra, model.PackageExtra.package_id == model.Package.id).\
+            filter(model.PackageExtra.key == 'guid').\
+            filter(model.PackageExtra.value == str(guid)).\
+            filter(model.PackageExtra.state == 'active').\
+            filter(model.Package.state == 'active').\
+            filter(~model.Package.id.in_(owned))
+
+        if is_series:
+            orphans = orphans.filter(model.Package.type == 'dataset_series')
+        else:
+            orphans = orphans.filter(model.Package.type != 'dataset_series')
+
+        return orphans.first()
 
     def _parse_and_collect(
         self,

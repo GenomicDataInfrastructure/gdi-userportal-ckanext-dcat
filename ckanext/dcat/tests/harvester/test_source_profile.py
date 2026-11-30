@@ -25,9 +25,14 @@ def harvester():
     return instance
 
 
+INSTALLED = {"euro_health_dcat_ap_r8", "fairdatapoint_dcat_ap", "euro_dcat_ap_nl", "euro_dcat_ap_3"}
+
+
 @pytest.fixture(autouse=True)
 def deployment_config():
-    with patch("ckanext.dcat.harvesters.rdf.p.toolkit.config", CONFIG):
+    with patch("ckanext.dcat.harvesters.rdf.p.toolkit.config", CONFIG), patch(
+        "ckanext.dcat.harvesters.rdf.installed_rdf_profiles", lambda: INSTALLED
+    ):
         yield
 
 
@@ -82,3 +87,52 @@ def test_a_source_config_with_an_enabled_profile_is_accepted(harvester):
 def test_a_source_config_with_a_profile_that_is_not_enabled_is_rejected(harvester):
     with pytest.raises(ValueError, match="not enabled"):
         harvester.validate_config(json.dumps({"metadata_profile": "retired_profile"}))
+
+
+def _gathered_error(harvester):
+    message, _ = harvester._save_gather_error.call_args[0]
+    return message
+
+
+def test_a_chain_that_is_not_installed_is_reported_and_harvests_nothing(harvester):
+    config = {**CONFIG, "ckanext.dcat.metadata_profiles.healthdcat_r8.rdf_profiles": "euro_health_dcat_ap_r9"}
+    with patch("ckanext.dcat.harvesters.rdf.p.toolkit.config", config):
+        assert harvester.gather_stage(_job({"metadata_profile": "healthdcat_r8"})) == []
+
+    assert "euro_health_dcat_ap_r9" in _gathered_error(harvester) and "not installed" in _gathered_error(harvester)
+
+
+def test_a_legacy_chain_that_is_not_installed_is_reported_and_harvests_nothing(harvester):
+    assert harvester.gather_stage(_job({"profile": "no_such_profile"})) == []
+
+    assert "no_such_profile" in _gathered_error(harvester)
+
+
+def test_a_parser_that_cannot_load_its_profiles_is_reported_and_harvests_nothing(harvester):
+    from ckanext.dcat.exceptions import RDFProfileException
+
+    harvester._get_content_and_type = MagicMock(return_value=("<a> <b> <c> .", "text/turtle"))
+    with patch("ckanext.dcat.harvesters.rdf.RDFParser", side_effect=RDFProfileException("Unknown RDF profiles: x")):
+        assert harvester.gather_stage(_job(None)) == []
+
+    assert "Unknown RDF profiles: x" in _gathered_error(harvester)
+
+
+def test_the_parser_of_a_harvest_keeps_invalid_values(harvester):
+    harvester._get_content_and_type = MagicMock(return_value=("<a> <b> <c> .", "text/turtle"))
+    with patch("ckanext.dcat.harvesters.rdf.RDFParser") as parser:
+        parser.return_value.parse.side_effect = __import__("ckanext.dcat.exceptions", fromlist=["x"]).RDFParserException("stop")
+        harvester.gather_stage(_job(None))
+
+    assert parser.call_args.kwargs["keep_invalid_values"] is True
+
+
+@pytest.mark.parametrize("config", ["{not json", "[1, 2]", '"text"'])
+def test_a_source_config_that_is_not_a_json_object_is_reported_and_harvests_nothing(harvester, config):
+    job = MagicMock()
+    job.source.id = "source-id"
+    job.source.config = config
+
+    assert harvester.gather_stage(job) == []
+
+    assert "source-id" in _gathered_error(harvester) and "config" in _gathered_error(harvester)

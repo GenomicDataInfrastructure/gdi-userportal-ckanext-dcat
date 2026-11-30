@@ -1,0 +1,174 @@
+"""
+What happens in a real harvest (CKAN database, Solr and the harvest queues) with the identity of a
+dataset and with a value CKAN rejects:
+
+* two sources that publish the same dataset URI each keep their own dataset;
+* a second harvest of a source updates its dataset;
+* a dataset that has the guid but that no source imported is adopted, not duplicated;
+* a value CKAN rejects (a resource size that is not an integer) is left out and reported, and the report
+  is kept when a later step of the import fails.
+"""
+import pytest
+import responses
+from unittest.mock import patch
+
+import ckan.model as model
+import ckanext.harvest.model as harvest_model
+from ckantoolkit.tests import helpers
+
+from ckanext.dcat.harvesters.invalid_values import WARNING_PREFIX
+from ckanext.dcat.tests.harvester import test_harvester
+from ckanext.dcat.tests.harvester.test_harvester import FunctionalHarvestTest, clean_queues  # noqa: F401
+
+DATASET_URI = "https://data.some.org/catalog/datasets/1"
+FIRST_URL = "http://first.example.org/catalog.rdf"
+SECOND_URL = "http://second.example.org/catalog.rdf"
+
+CATALOG = """<?xml version="1.0" encoding="utf-8" ?>
+<rdf:RDF xmlns:dct="http://purl.org/dc/terms/" xmlns:dcat="http://www.w3.org/ns/dcat#"
+         xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <dcat:Catalog rdf:about="https://data.some.org/catalog">
+    <dcat:dataset>
+      <dcat:Dataset rdf:about="%(uri)s">
+        <dct:title>Example dataset 1</dct:title>
+        %(distribution)s
+      </dcat:Dataset>
+    </dcat:dataset>
+  </dcat:Catalog>
+</rdf:RDF>
+"""
+PLAIN = CATALOG % {"uri": DATASET_URI, "distribution": ""}
+BAD_SIZE = CATALOG % {
+    "uri": DATASET_URI,
+    "distribution": """<dcat:distribution><dcat:Distribution rdf:about="https://data.some.org/dist/1">
+        <dcat:accessURL rdf:resource="https://data.some.org/files/1"/>
+        <dcat:byteSize>large</dcat:byteSize>
+      </dcat:Distribution></dcat:distribution>""",
+}
+
+
+def _datasets():
+    return model.Session.query(model.Package).filter(model.Package.type == "dataset", model.Package.state == "active")
+
+
+def _guid_objects(source_id):
+    return (
+        model.Session.query(harvest_model.HarvestObject)
+        .filter(harvest_model.HarvestObject.harvest_source_id == source_id)
+        .all()
+    )
+
+
+@pytest.mark.usefixtures("with_plugins", "clean_db", "clean_index", "clean_queues")
+@pytest.mark.ckan_config("ckan.plugins", "dcat harvest dcat_rdf_harvester test_rdf_harvester")
+class TestIdentityAndImport(FunctionalHarvestTest):
+    def _serve(self, url, content):
+        self._add_responses_solr_passthru()
+        responses.add(responses.GET, url, body=content, content_type="application/rdf+xml")
+        responses.add(responses.HEAD, url, status=405, content_type="application/rdf+xml")
+
+    def _source(self, url, name):
+        return self._create_harvest_source(url, name=name, title=name)
+
+    @responses.activate
+    def test_two_sources_with_the_same_dataset_uri_each_keep_their_own_dataset(self):
+        self._serve(FIRST_URL, PLAIN)
+        self._serve(SECOND_URL, PLAIN)
+        first = self._source(FIRST_URL, "first-source")
+        second = self._source(SECOND_URL, "second-source")
+
+        self._run_full_job(first["id"])
+        self._run_full_job(second["id"])
+
+        assert _datasets().count() == 2
+        first_package = _guid_objects(first["id"])[0].package_id
+        second_package = _guid_objects(second["id"])[0].package_id
+        assert first_package and second_package and first_package != second_package
+
+    @responses.activate
+    def test_the_second_source_does_not_overwrite_the_dataset_of_the_first(self):
+        self._serve(FIRST_URL, PLAIN)
+        self._serve(SECOND_URL, PLAIN.replace("Example dataset 1", "Changed by the second source"))
+        first = self._source(FIRST_URL, "first-source")
+        second = self._source(SECOND_URL, "second-source")
+
+        self._run_full_job(first["id"])
+        self._run_full_job(second["id"])
+
+        package = helpers.call_action("package_show", id=_guid_objects(first["id"])[0].package_id)
+        assert package["title"] == "Example dataset 1"
+
+    @responses.activate
+    def test_a_second_harvest_of_a_source_updates_its_dataset(self):
+        self._serve(FIRST_URL, PLAIN)
+        first = self._source(FIRST_URL, "first-source")
+        self._run_full_job(first["id"])
+        self._run_jobs(first["id"])  # finishes the first job, so the next one can be created
+        package_id = _guid_objects(first["id"])[0].package_id
+
+        responses.replace(responses.GET, FIRST_URL, body=PLAIN.replace("Example dataset 1", "Renamed"), content_type="application/rdf+xml")
+        self._run_full_job(first["id"])
+
+        assert _datasets().count() == 1
+        assert helpers.call_action("package_show", id=package_id)["title"] == "Renamed"
+        current = [o for o in _guid_objects(first["id"]) if o.current]
+        assert len(current) == 1 and current[0].package_id == package_id
+
+    @responses.activate
+    def test_a_dataset_with_the_guid_that_no_source_imported_is_adopted_and_not_duplicated(self):
+        self._add_responses_solr_passthru()
+        manual = helpers.call_action(
+            "package_create",
+            name="made-by-hand",
+            title="Example dataset 1",
+            extras=[{"key": "guid", "value": DATASET_URI}],
+        )
+        self._serve(FIRST_URL, PLAIN)
+        first = self._source(FIRST_URL, "first-source")
+
+        self._run_full_job(first["id"])
+
+        assert _datasets().count() == 1
+        assert _guid_objects(first["id"])[0].package_id == manual["id"]
+
+    @responses.activate
+    def test_a_dataset_that_another_source_imported_is_not_adopted(self):
+        self._serve(FIRST_URL, PLAIN)
+        self._serve(SECOND_URL, PLAIN)
+        first = self._source(FIRST_URL, "first-source")
+        self._run_full_job(first["id"])
+        second = self._source(SECOND_URL, "second-source")
+
+        self._run_full_job(second["id"])
+
+        owned_by_first = _guid_objects(first["id"])[0].package_id
+        assert _guid_objects(second["id"])[0].package_id != owned_by_first
+
+    @responses.activate
+    def test_a_resource_size_that_is_not_an_integer_is_left_out_and_reported(self):
+        self._serve(FIRST_URL, BAD_SIZE)
+        first = self._source(FIRST_URL, "first-source")
+
+        self._run_full_job(first["id"])
+
+        (harvest_object,) = _guid_objects(first["id"])
+        package = helpers.call_action("package_show", id=harvest_object.package_id)
+        (resource,) = package["resources"]
+        assert resource["url"] == "https://data.some.org/files/1"
+        assert not resource.get("size")
+        messages = [error.message for error in harvest_object.errors]
+        assert len(messages) == 1 and messages[0].startswith(WARNING_PREFIX)
+        assert "resources[0].size = 'large'" in messages[0]
+
+    @responses.activate
+    def test_the_report_is_kept_when_a_plugin_fails_after_the_import(self):
+        self._serve(FIRST_URL, BAD_SIZE)
+        first = self._source(FIRST_URL, "first-source")
+
+        with patch.object(test_harvester.TestRDFHarvester, "after_create", lambda self, *args: "plugin failed"):
+            self._run_full_job(first["id"])
+
+        (harvest_object,) = _guid_objects(first["id"])
+        messages = [error.message for error in harvest_object.errors]
+        assert any(m.startswith(WARNING_PREFIX) for m in messages)
+        assert any("plugin failed" in m for m in messages)
