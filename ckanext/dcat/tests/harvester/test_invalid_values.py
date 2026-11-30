@@ -62,6 +62,90 @@ class TestWithoutInvalidValues:
         assert dropped and dataset == {"resources": [{}]}
 
 
+class TestListsOfValues:
+    CHOICE = ['Unexpected choice "xx"']
+
+    def test_only_the_item_the_message_quotes_is_dropped(self):
+        dataset = {"language": ["en", "xx", "nl"]}
+
+        dropped = without_invalid_values(dataset, {"language": self.CHOICE})
+
+        assert dataset == {"language": ["en", "nl"]}
+        assert dropped == [("language (some of the values)", ["xx"], self.CHOICE)]
+
+    def test_the_whole_list_goes_when_the_message_quotes_no_item(self):
+        dataset = {"language": ["en", "xx"]}
+
+        dropped = without_invalid_values(dataset, {"language": ["Invalid value"]})
+
+        assert dataset == {}
+        assert dropped == [("language", ["en", "xx"], ["Invalid value"])]
+
+    def test_the_whole_list_goes_when_the_message_quotes_every_item(self):
+        dataset = {"language": ["xx", "yy"]}
+
+        without_invalid_values(dataset, {"language": ['Unexpected choice "xx"', 'Unexpected choice "yy"']})
+
+        assert dataset == {}
+
+    def test_the_whole_list_goes_without_per_item(self):
+        dataset = {"language": ["en", "xx"]}
+
+        without_invalid_values(dataset, {"language": self.CHOICE}, per_item=False)
+
+        assert dataset == {}
+
+    def test_an_item_of_a_list_of_a_repeating_field_is_found_too(self):
+        dataset = {"resources": [{"language": ["en", "xx"]}]}
+
+        without_invalid_values(dataset, {"resources": [{"language": self.CHOICE}]})
+
+        assert dataset == {"resources": [{"language": ["en"]}]}
+
+    def test_a_valid_item_stays_when_the_dataset_is_imported_without_the_bad_one(self):
+        def action(context, dataset):
+            if "xx" in dataset.get("language", []):
+                raise toolkit.ValidationError({"language": self.CHOICE})
+            return dataset["id"]
+
+        dataset = {"id": "1", "language": ["en", "xx"]}
+
+        _, warning = call_dropping_invalid_values(action, {}, dataset)
+
+        assert dataset["language"] == ["en"]
+        assert "language (some of the values) = ['xx']" in warning
+
+    def test_the_whole_list_is_dropped_when_the_dataset_does_not_validate_without_the_item_alone(self):
+        calls = []
+
+        def action(context, dataset):
+            calls.append(dict(dataset))
+            languages = dataset.get("language")
+            if languages is None:
+                return dataset["id"]
+            if "xx" in languages:
+                raise toolkit.ValidationError({"language": self.CHOICE})
+            raise toolkit.ValidationError({"language": ["Needs at least two values"]})
+
+        steps = []
+        dataset = {"id": "1", "language": ["en", "xx"]}
+
+        _, warning = call_dropping_invalid_values(action, {}, dataset, before_retry=lambda: steps.append("bookkeeping"))
+
+        assert "language" not in dataset
+        assert "language = ['en', 'xx']" in warning
+        assert len(calls) == 3 and steps == ["bookkeeping", "bookkeeping"]
+
+    def test_the_original_error_is_raised_when_neither_attempt_validates(self):
+        def action(context, dataset):
+            raise toolkit.ValidationError({"language": self.CHOICE, "title": ["Missing value"]})
+
+        with pytest.raises(toolkit.ValidationError) as raised:
+            call_dropping_invalid_values(action, {}, {"id": "1", "language": ["en", "xx"]})
+
+        assert raised.value.error_dict["language"] == self.CHOICE
+
+
 def test_the_warning_names_the_value_and_what_ckan_said():
     line = describe([("number_of_records", "about 1000", INVALID_INTEGER)])
 
