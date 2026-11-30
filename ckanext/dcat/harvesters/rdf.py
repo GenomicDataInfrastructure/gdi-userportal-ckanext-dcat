@@ -525,12 +525,15 @@ class DCATRDFHarvester(DCATHarvester):
         # A dataset that has the guid but that no harvest source imported (the source was deleted and
         # created again, or the datasets were made by hand): adopt it instead of creating a duplicate.
         # One that another source imported is never taken over.
+        # The guid extra is looked up as the harvesters do on every CKAN version (the package_extra table
+        # before CKAN 2.12, the extras column of the package after it).
+        with_the_guid = [row.id for row in self._read_datasets_from_db(str(guid))]
+        if not with_the_guid:
+            return None
+
         owned = model.Session.query(HarvestObject.package_id).filter(HarvestObject.package_id.isnot(None))
         orphans = model.Session.query(model.Package).\
-            join(model.PackageExtra, model.PackageExtra.package_id == model.Package.id).\
-            filter(model.PackageExtra.key == 'guid').\
-            filter(model.PackageExtra.value == str(guid)).\
-            filter(model.PackageExtra.state == 'active').\
+            filter(model.Package.id.in_(with_the_guid)).\
             filter(model.Package.state == 'active').\
             filter(~model.Package.id.in_(owned))
 
