@@ -7,6 +7,7 @@ from rdflib.namespace import DCTERMS as DCT
 from rdflib.namespace import SKOS, Namespace
 
 from ckanext.dcat.profiles.base import VCARD, CleanedURIRef, URIRefOrLiteral
+from ckanext.dcat.profiles.r8_authority_codes import AUTHORITY_CODES
 from ckanext.dcat.utils import resource_uri
 from ckanext.dcat.profiles.euro_health_dcat_ap import (
     DPV,
@@ -75,20 +76,19 @@ TYPED_OBJECTS = (
 )
 
 # The controlled vocabularies R8 requires, all under one host.
-# A bare authority code of such a vocabulary is written as its IRI; a value that is already
-# an IRI (Wikidata and ADMS ones included) or is not shaped like a code is left alone.
+# A bare code is written as the IRI of its vocabulary only when it is one of the codes of that closed
+# vocabulary (r8_authority_codes). A value that is already an IRI (Wikidata and ADMS ones included) or is
+# not such a code (a version number, an acronym, a word) is left alone and goes on as text.
 HDEU_AUTHORITY = "https://hdeu-dcat.data.health.europa.eu/resource/authority"
-UPPERCASE_CODE = re.compile(r"^[A-Z0-9][A-Z0-9_.\-]*$")
-LOWERCASE_CODE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 VOCABULARIES = {
-    "healthcategories": (UPPERCASE_CODE, [HEALTHDCATAP.healthCategory]),
-    "health-theme": (UPPERCASE_CODE, [HEALTHDCATAP.healthTheme]),
-    "coding-system": (UPPERCASE_CODE, [HEALTHDCATAP.hasCodingSystem]),
-    "standard": (UPPERCASE_CODE, [DCT.conformsTo]),
+    "healthcategories": [HEALTHDCATAP.healthCategory],
+    "health-theme": [HEALTHDCATAP.healthTheme],
+    "coding-system": [HEALTHDCATAP.hasCodingSystem],
+    "standard": [DCT.conformsTo],
 }
 # Agents (publisher type), and the activity behind prov:wasGeneratedBy (health activity type)
-PUBLISHER_TYPE = ("publisher-type", LOWERCASE_CODE)
-HEALTH_ACTIVITY_TYPE = ("health-activity", UPPERCASE_CODE)
+PUBLISHER_TYPE = "publisher-type"
+HEALTH_ACTIVITY_TYPE = "health-activity"
 AGENT_PREDICATES = (DCT.publisher, DCT.creator, HEALTHDCATAP.hdab, GEODCATAP.custodian, HEALTHDCATAP.hdabCoordinator)
 
 # R8 allows several values where the CKAN field holds one. When the loaded schema keeps the field
@@ -227,25 +227,29 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
             )
 
     def _expand_vocabulary_codes(self, dataset_ref):
-        for vocabulary, (code, predicates) in VOCABULARIES.items():
+        for vocabulary, predicates in VOCABULARIES.items():
             for predicate in predicates:
-                self._expand_codes(dataset_ref, predicate, vocabulary, code)
+                self._expand_codes(dataset_ref, predicate, vocabulary)
 
-        vocabulary, code = PUBLISHER_TYPE
         for predicate in AGENT_PREDICATES:
             for agent_ref in list(self.g.objects(dataset_ref, predicate)):
-                self._expand_codes(agent_ref, DCT.type, vocabulary, code)
+                self._expand_codes(agent_ref, DCT.type, PUBLISHER_TYPE)
 
-        vocabulary, code = HEALTH_ACTIVITY_TYPE
         for activity_ref in list(self.g.objects(dataset_ref, PROV.wasGeneratedBy)):
-            self._expand_codes(activity_ref, DCT.type, vocabulary, code)
+            self._expand_codes(activity_ref, DCT.type, HEALTH_ACTIVITY_TYPE)
 
-    def _expand_codes(self, subject, predicate, vocabulary, code):
+    def _expand_codes(self, subject, predicate, vocabulary):
+        codes = AUTHORITY_CODES[vocabulary]
         for value in list(self.g.objects(subject, predicate)):
             # A bare code is a literal, or a relative IRI where the serializer wraps it in URIRef
-            if isinstance(value, (Literal, URIRef)) and code.match(str(value)):
+            if isinstance(value, (Literal, URIRef)) and str(value) in codes:
                 self.g.remove((subject, predicate, value))
                 self.g.add((subject, predicate, URIRef(f"{HDEU_AUTHORITY}/{vocabulary}/{value}")))
+                log.info("%s: the code %r of %s is written as an IRI of the %s vocabulary", subject, str(value), predicate, vocabulary)
+            elif isinstance(value, URIRef) and not IRI_SCHEME.match(str(value)):
+                # Not a code of the vocabulary and not an IRI either: keep the text as text, not as a relative IRI
+                self.g.remove((subject, predicate, value))
+                self.g.add((subject, predicate, Literal(str(value))))
 
     def _type_the_objects(self, dataset_ref):
         for predicate, rdf_class, text_predicate, type_iris in TYPED_OBJECTS:

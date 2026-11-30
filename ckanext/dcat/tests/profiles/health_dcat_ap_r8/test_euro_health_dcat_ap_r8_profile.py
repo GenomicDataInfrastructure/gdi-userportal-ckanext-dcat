@@ -10,10 +10,11 @@ import logging
 from unittest import mock
 
 import pytest
-from rdflib import RDF, XSD, Graph, Literal, URIRef
+from rdflib import RDF, XSD, BNode, Graph, Literal, URIRef
 from rdflib.namespace import DCTERMS as DCT
 from rdflib.namespace import Namespace
 
+from ckanext.dcat.profiles.r8_authority_codes import AUTHORITY_CODES
 from ckanext.dcat.profiles import (
     EuropeanHealthDCATAPProfile,
     EuropeanHealthDCATAPR8Profile,
@@ -880,6 +881,42 @@ class TestVocabularyIris:
         (node,) = values(graph, HEALTHDCATAP.healthCategory)
         assert not str(node).startswith(HDEU)
         assert values(graph, SKOS.prefLabel, node) == [Literal(text)]
+
+    @pytest.mark.parametrize(
+        "key, predicate, text",
+        [
+            ("conforms_to", DCT.conformsTo, "GDPR"),
+            ("conforms_to", DCT.conformsTo, "1.0"),
+            ("conforms_to", DCT.conformsTo, "2016"),
+            ("health_category", HEALTHDCATAP.healthCategory, "DNA"),
+            ("health_theme", HEALTHDCATAP.healthTheme, "COVID"),
+            ("coding_system", HEALTHDCATAP.hasCodingSystem, "LOINC2"),
+        ],
+    )
+    def test_a_value_shaped_like_a_code_but_not_in_the_vocabulary_stays_text(self, key, predicate, text):
+        """The vocabularies are closed: an acronym or a version number is not turned into an invented IRI."""
+        graph = serialize({key: [text]})
+
+        (node,) = values(graph, predicate)
+        assert isinstance(node, BNode)
+        assert not str(node).startswith(HDEU)
+        assert text in {str(o) for _, o in graph.predicate_objects(node)}
+
+    @pytest.mark.parametrize("vocabulary", sorted(AUTHORITY_CODES))
+    def test_every_code_of_a_vocabulary_is_an_iri(self, vocabulary):
+        assert AUTHORITY_CODES[vocabulary]
+        assert all(code and code == code.strip() for code in AUTHORITY_CODES[vocabulary])
+
+    def test_a_publisher_type_that_is_not_in_the_vocabulary_stays_text(self):
+        graph = serialize({"hdab": [{"uri": "http://example.org/a", "name": "A", "type": "college"}]})
+
+        (agent,) = values(graph, HEALTHDCATAP.hdab)
+        assert values(graph, DCT.type, agent) == [Literal("college")]
+
+    def test_a_health_activity_type_that_is_not_in_the_vocabulary_stays_text(self):
+        graph = serialize({"was_generated_by": [{"uri": "http://example.org/act", "dct_type": "COVID"}]})
+
+        assert values(graph, DCT.type, URIRef("http://example.org/act")) == [Literal("COVID")]
 
     @pytest.mark.parametrize("role", ["hdab", "custodian", "hdab_coordinator", "publisher"])
     def test_a_publisher_type_code_becomes_an_iri_on_every_agent(self, role):
