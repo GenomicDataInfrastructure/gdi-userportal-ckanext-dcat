@@ -345,10 +345,13 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
         for key, predicate in (("email", CV.email), ("url", CV.contactPage), ("telephone", CV.telephone)):
             found = sorted(
                 {
-                    self._without_mailto(str(value)) if key == "email" else str(value)
-                    for value in self.g.objects(contact_point, predicate)
+                    text
+                    for text in (
+                        (self._without_mailto(str(value)) if key == "email" else str(value)).strip()
+                        for value in self.g.objects(contact_point, predicate)
+                    )
+                    if text
                 }
-                - {""}
             )
             if not found:
                 continue
@@ -985,7 +988,7 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
         return not is_multiple_text(url)
 
     def _single_contact_url(self, contact):
-        urls = self._as_list(contact.get("url"))
+        urls = self._strings(contact.get("url"))
         if len(urls) > 1:
             log.warning(
                 "contact %s has %d URLs but R8 allows one vcard:hasURL; only the first is kept",

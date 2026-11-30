@@ -154,34 +154,54 @@ class EuropeanHealthDCATAPProfile(EuropeanDCATAP3Profile):
         for annotation_ref in self.g.objects(dataset_ref, DQV.hasQualityAnnotation):
             annotation_dict = {}
 
-            # Get the body (must be a URI)
-            body = self._object_value(annotation_ref, OA.hasBody)
-            if body and isinstance(body, str) and body.startswith(("http://", "https://")):
+            # The body and the target are IRIs. Read as such, not through _object_value, which gives the
+            # rdfs:label of an IRI that has one and so loses the IRI.
+            body = self._http_iri(annotation_ref, OA.hasBody)
+            if body:
                 annotation_dict["body"] = body
 
-            # Get the target (must be a URI)
-            target = self._object_value(annotation_ref, OA.hasTarget)
-            if target and isinstance(target, str) and target.startswith(("http://", "https://")):
+            target = self._http_iri(annotation_ref, OA.hasTarget)
+            if target:
                 annotation_dict["target"] = target
 
             # Only include the annotation if both body and target are valid URIs
             if "body" not in annotation_dict or "target" not in annotation_dict:
                 continue
 
-            # The motivation is an IRI (the range of oa:motivatedBy). A literal is ignored.
-            for motivation in self.g.objects(annotation_ref, OA.motivatedBy):
-                if isinstance(motivation, URIRef) and str(motivation).startswith(("http://", "https://")):
-                    annotation_dict["motivated_by"] = str(motivation)
-                    break
-                log.warning(
-                    "%s has oa:motivatedBy %r, which is not an IRI; it is not read",
-                    annotation_ref,
-                    str(motivation),
-                )
+            # The motivation is an IRI (the range of oa:motivatedBy). A literal is ignored. oa:motivatedBy
+            # allows several: the first IRI by text is kept, so it is the same on every harvest.
+            motivations = sorted(self.g.objects(annotation_ref, OA.motivatedBy), key=str)
+            iris = [m for m in motivations if self._is_http_iri(m)]
+            for motivation in motivations:
+                if motivation not in iris:
+                    log.warning(
+                        "%s has oa:motivatedBy %r, which is not an http(s) IRI; it is not read",
+                        annotation_ref,
+                        str(motivation),
+                    )
+            if iris:
+                annotation_dict["motivated_by"] = str(iris[0])
+                if len(iris) > 1:
+                    log.warning(
+                        "%s has %d oa:motivatedBy IRIs but only one is read: %s is kept, dropped: %s",
+                        annotation_ref,
+                        len(iris),
+                        iris[0],
+                        ", ".join(str(iri) for iri in iris[1:]),
+                    )
 
             quality_annotation.append(annotation_dict)
 
         return quality_annotation
+
+    @staticmethod
+    def _is_http_iri(node):
+        return isinstance(node, URIRef) and str(node).startswith(("http://", "https://"))
+
+    def _http_iri(self, subject, predicate):
+        """The first object of the property that is an http(s) IRI, by text; None when there is none."""
+        iris = sorted(str(o) for o in self.g.objects(subject, predicate) if self._is_http_iri(o))
+        return iris[0] if iris else None
 
     def _parse_retention_period(self, subject_ref):
         """

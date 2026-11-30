@@ -2372,7 +2372,7 @@ class TestBlankContactValues:
 """
         (publisher,) = parse(turtle, schema=schema)["publisher"]
 
-        assert "email" not in publisher
+        assert not publisher.get("email")
 
 
 class TestQualityAnnotationMotivation:
@@ -2417,3 +2417,120 @@ class TestQualityAnnotationMotivation:
 
         (annotation,) = values(graph, DQV.hasQualityAnnotation)
         assert values(graph, OA.motivatedBy, annotation) == []
+
+
+class TestQualityAnnotationIris:
+    """The body, the target and the motivation of a quality annotation are IRIs, and an IRI stays one."""
+
+    TTL = PREFIXES + """
+@prefix dqv: <http://www.w3.org/ns/dqv#> .
+@prefix oa: <http://www.w3.org/ns/oa#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+<http://example.org/dataset> a dcat:Dataset ;
+    dqv:hasQualityAnnotation [ a oa:Annotation ;
+        oa:hasBody <https://quality.example.org/certificates/1> ;
+        oa:hasTarget <http://example.org/dataset> %s ] .
+%s
+"""
+    BODY = "https://quality.example.org/certificates/1"
+
+    @pytest.mark.parametrize("profile_class", [EuropeanHealthDCATAPProfile, EuropeanHealthDCATAPR8Profile])
+    def test_a_body_with_a_label_is_still_read_as_the_iri(self, profile_class):
+        turtle = self.TTL % ("", f'<{self.BODY}> rdfs:label "Certificate 1" .')
+
+        (annotation,) = parse(turtle, profile_class)["quality_annotation"]
+
+        assert annotation["body"] == self.BODY
+
+    @pytest.mark.parametrize("profile_class", [EuropeanHealthDCATAPProfile, EuropeanHealthDCATAPR8Profile])
+    def test_a_target_with_a_label_is_still_read_as_the_iri(self, profile_class):
+        turtle = self.TTL % ("", '<http://example.org/dataset> rdfs:label "The dataset" .')
+
+        (annotation,) = parse(turtle, profile_class)["quality_annotation"]
+
+        assert annotation["target"] == "http://example.org/dataset"
+
+    def test_a_body_that_is_a_literal_drops_the_annotation(self):
+        turtle = self.TTL.replace("oa:hasBody <https://quality.example.org/certificates/1>", 'oa:hasBody "text"') % ("", "")
+
+        assert not parse(turtle, EuropeanHealthDCATAPProfile).get("quality_annotation")
+
+    @pytest.mark.parametrize(
+        "order",
+        [
+            "; oa:motivatedBy <http://example.org/m2> , <http://example.org/m1>",
+            "; oa:motivatedBy <http://example.org/m1> , <http://example.org/m2>",
+        ],
+    )
+    def test_several_motivations_keep_the_same_one_and_say_what_is_dropped(self, order, caplog):
+        with caplog.at_level(logging.WARNING):
+            (annotation,) = parse(self.TTL % (order, ""), EuropeanHealthDCATAPProfile)["quality_annotation"]
+
+        assert annotation["motivated_by"] == "http://example.org/m1"
+        message = next(r.getMessage() for r in caplog.records if "oa:motivatedBy" in r.getMessage())
+        assert "m1" in message and "m2" in message
+
+    def test_one_motivation_gives_no_warning(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            parse(self.TTL % ("; oa:motivatedBy <http://example.org/m1>", ""), EuropeanHealthDCATAPProfile)
+
+        assert not caplog.records
+
+    def test_an_iri_that_is_not_http_is_called_what_it_is(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            (annotation,) = parse(
+                self.TTL % ("; oa:motivatedBy <urn:example:motivation>", ""), EuropeanHealthDCATAPProfile
+            )["quality_annotation"]
+
+        assert "motivated_by" not in annotation
+        assert any("not an http(s) IRI" in r.getMessage() for r in caplog.records)
+
+
+class TestWhitespaceOnlyContactPages:
+    CONTACT_PAGE = PREFIXES + """
+@prefix cv: <http://data.europa.eu/m8g/> .
+@prefix foaf: <http://xmlns.com/foaf/0.1/> .
+<http://example.org/dataset> a dcat:Dataset ; dct:publisher <http://example.org/publisher> .
+<http://example.org/publisher> a foaf:Agent ; foaf:name "P" ;
+    cv:contactPoint [ a cv:ContactPoint ; cv:contactPage " " ; cv:email "p@example.org" ] .
+"""
+
+    def test_a_whitespace_only_contact_page_is_not_read(self):
+        (publisher,) = parse(self.CONTACT_PAGE)["publisher"]
+
+        assert not publisher.get("url")
+        assert publisher["email"] == ["p@example.org"]
+
+    def test_a_whitespace_only_contact_page_is_not_read_when_the_schema_holds_one(self):
+        single = {
+            **SCHEMA,
+            "dataset_fields": [
+                _field(
+                    "publisher",
+                    repeating_subfields=[
+                        _field(n, **(LISTED if n in ("email", "telephone") else {}))
+                        for n in ("uri", "name", "name_translated", "email", "url", "type", "publisher_note", *CONTACT_POINT)
+                    ],
+                )
+                if f["field_name"] == "publisher"
+                else f
+                for f in SCHEMA["dataset_fields"]
+            ],
+        }
+
+        (publisher,) = parse(self.CONTACT_PAGE, schema=single)["publisher"]
+
+        assert not publisher.get("url")
+
+    def test_a_whitespace_only_url_of_a_dataset_contact_is_not_written(self):
+        graph = serialize({"contact": [{"name": "C", "email": "c@example.org", "url": [" "]}]})
+
+        (contact,) = values(graph, DCAT.contactPoint)
+        assert values(graph, VCARD.hasURL, contact) == []
+
+    def test_a_whitespace_only_url_of_an_agent_is_not_written(self):
+        graph = serialize({"hdab": [{"uri": "http://example.org/a", "name": "A", "email": ["a@example.org"], "url": [" "]}]})
+
+        (agent,) = values(graph, HEALTHDCATAP.hdab)
+        (contact_point,) = values(graph, CV.contactPoint, agent)
+        assert values(graph, CV.contactPage, contact_point) == []

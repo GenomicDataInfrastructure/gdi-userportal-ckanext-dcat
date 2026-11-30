@@ -1097,7 +1097,7 @@ class RDFProfile(object):
         if isinstance(urls, str):
             urls = [urls]
         for url in urls or []:
-            if url:
+            if url and str(url).strip():
                 self.g.add((contact_details, VCARD.hasURL, CleanedURIRef(url)))
 
     def _add_spatial_value_to_graph(self, spatial_ref, predicate, value):
