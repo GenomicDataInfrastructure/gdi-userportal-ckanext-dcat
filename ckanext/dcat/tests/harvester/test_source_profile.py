@@ -95,9 +95,9 @@ def _gathered_error(harvester):
 
 
 def test_a_chain_that_is_not_installed_is_reported_and_harvests_nothing(harvester):
-    config = {**CONFIG, "ckanext.dcat.metadata_profiles.healthdcat_r8.rdf_profiles": "euro_health_dcat_ap_r9"}
+    config = {**CONFIG, "ckanext.dcat.metadata_profiles.profile_b.rdf_profiles": "euro_health_dcat_ap_r9"}
     with patch("ckanext.dcat.harvesters.rdf.p.toolkit.config", config):
-        assert harvester.gather_stage(_job({"metadata_profile": "healthdcat_r8"})) == []
+        assert harvester.gather_stage(_job({"metadata_profile": "profile_b"})) == []
 
     assert "euro_health_dcat_ap_r9" in _gathered_error(harvester) and "not installed" in _gathered_error(harvester)
 

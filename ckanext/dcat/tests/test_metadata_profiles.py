@@ -198,8 +198,8 @@ class TestInstalledChains:
     def test_a_pack_chain_that_is_not_installed_is_rejected_when_checked(self):
         installed = INSTALLED - {"euro_health_dcat_ap_r8"}
 
-        with pytest.raises(MetadataProfileError, match="metadata_profiles.healthdcat_r8.rdf_profiles.*euro_health_dcat_ap_r8"):
-            resolve_source_profile({"metadata_profile": "healthdcat_r8"}, BOTH, installed)
+        with pytest.raises(MetadataProfileError, match="metadata_profiles.profile_b.rdf_profiles.*euro_health_dcat_ap_r8"):
+            resolve_source_profile({"metadata_profile": "profile_b"}, BOTH, installed)
 
     def test_the_default_chain_is_checked_too(self):
         installed = INSTALLED - {"euro_dcat_ap_nl"}
@@ -208,10 +208,10 @@ class TestInstalledChains:
             resolve_source_profile({}, BOTH, installed)
 
     def test_an_installed_pack_chain_passes(self):
-        assert resolve_source_profile({}, BOTH, INSTALLED).rdf_profiles == GDI_CHAIN
+        assert resolve_source_profile({}, BOTH, INSTALLED).rdf_profiles == CHAIN_A
 
     def test_a_chain_is_not_checked_when_no_installed_set_is_given(self):
-        assert resolve_source_profile({"metadata_profile": "healthdcat_r8"}, BOTH).rdf_profiles == R8_CHAIN
+        assert resolve_source_profile({"metadata_profile": "profile_b"}, BOTH).rdf_profiles == R8_CHAIN
 
     def test_a_legacy_chain_may_use_commas(self):
         resolved = resolve_source_profile({"profile": "euro_dcat_ap_3,euro_dcat_ap_nl"}, BOTH, INSTALLED)
@@ -240,7 +240,7 @@ class TestInstalledChains:
 
 class TestMainWithoutEnabledProfiles:
     def test_a_main_profile_without_any_enabled_profile_is_a_configuration_error(self):
-        config = {"ckanext.dcat.metadata_profiles.main": "gdi_current", "ckanext.dcat.rdf.profiles": "euro_dcat_ap_3"}
+        config = {"ckanext.dcat.metadata_profiles.main": "profile_a", "ckanext.dcat.rdf.profiles": "euro_dcat_ap_3"}
 
         with pytest.raises(MetadataProfileError, match="no metadata profile is enabled"):
             main_profile(config)
