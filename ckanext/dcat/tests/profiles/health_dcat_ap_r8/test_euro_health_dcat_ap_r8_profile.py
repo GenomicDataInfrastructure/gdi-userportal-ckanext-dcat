@@ -1719,7 +1719,7 @@ class TestDistributionUrlsAndRightsAreLists:
     def test_it_round_trips(self):
         schema = distribution_lists_schema()
         dataset = parse(DISTRIBUTION_LISTS_TTL, schema=schema)
-        again = parse(serialize(dataset, schema=schema).serialize(format="turtle").replace(str(DATASET), str(DATASET)), schema=schema)
+        again = parse(serialize(dataset, schema=schema).serialize(format="turtle"), schema=schema)
 
         keys = ("access_url", "download_url")
         assert {k: again["resources"][0][k] for k in keys} == {k: dataset["resources"][0][k] for k in keys}
@@ -2277,3 +2277,72 @@ class TestShapesR8RejectsGiveAWarning:
             serialize({"hdab": [{"uri": "http://example.org/a", "name": "A", "email": ["a@example.org"]}]})
 
         assert not caplog.records
+
+
+class TestRoundTrips:
+    """parse(serialize(x)) gives x back, for what R8 changes about the shape of a value."""
+
+    @staticmethod
+    def _round_trip(dataset_dict):
+        graph = serialize(dataset_dict)
+        return parse(graph.serialize(format="turtle"))
+
+    def test_has_structured_data(self):
+        assert self._round_trip({"has_structured_data": True})["has_structured_data"] is True
+        assert self._round_trip({"has_structured_data": False})["has_structured_data"] is False
+
+    @pytest.mark.parametrize(
+        "key, vocabulary, code",
+        [
+            ("health_category", "healthcategories", "EHRS"),
+            ("health_theme", "health-theme", "HEALTH_SYSTEMS"),
+            ("coding_system", "coding-system", "SNOMED-CT"),
+        ],
+    )
+    def test_a_vocabulary_code_comes_back_as_its_iri_and_stays_that(self, key, vocabulary, code):
+        iri = f"{HDEU}/{vocabulary}/{code}"
+        first = self._round_trip({key: [code]})
+        second = self._round_trip({key: first[key]})
+
+        assert first[key] == [iri]
+        assert second[key] == [iri]
+
+    def test_a_publisher_type_code_comes_back_as_its_iri(self):
+        publisher = {"uri": "http://example.org/a", "name": "A", "email": ["a@example.org"], "type": "non-gov-org"}
+
+        (parsed,) = self._round_trip({"publisher": [publisher]})["publisher"]
+
+        assert parsed["type"] == f"{HDEU}/publisher-type/non-gov-org"
+
+    def test_a_text_that_is_not_a_code_survives(self):
+        dataset = self._round_trip({"coding_system": ["LOINC2"]})
+
+        assert dataset["coding_system"] == ["LOINC2"]
+
+    def test_the_quality_certificate(self):
+        annotation = {"body": "http://example.org/certificate", "target": "http://example.org/dataset", "motivated_by": "http://www.w3.org/ns/oa#assessing"}
+
+        dataset = self._round_trip({"quality_annotation": [annotation]})
+
+        assert dataset["quality_annotation"] == [annotation]
+
+    def test_the_publisher_note_in_the_default_language(self):
+        publisher = {"uri": "http://example.org/a", "name": "A", "email": ["a@example.org"], "publisher_note": {"en": "Quarterly"}}
+
+        (parsed,) = self._round_trip({"publisher": [publisher]})["publisher"]
+
+        assert parsed["publisher_note"]["en"] == "Quarterly"
+
+    def test_a_contact_point_with_opening_hours(self):
+        agent = {
+            "uri": "http://example.org/a",
+            "name": "A",
+            "email": ["a@example.org"],
+            "telephone": ["+32 2 555 0102"],
+            "opening_hours": [{"description_translated": {"en": "Weekdays"}, "frequency": ["http://publications.europa.eu/resource/authority/frequency/DAILY"]}],
+        }
+
+        (parsed,) = self._round_trip({"hdab": [agent]})["hdab"]
+
+        for key in ("email", "telephone", "opening_hours"):
+            assert parsed[key] == agent[key], key
