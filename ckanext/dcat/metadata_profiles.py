@@ -73,9 +73,14 @@ def enabled_profiles(config: Mapping) -> List[str]:
 def main_profile(config: Mapping) -> Optional[str]:
     """The profile used when a source names none: the configured main, else the first enabled."""
     enabled = enabled_profiles(config)
-    if not enabled:
-        return None
     main = (config.get(MAIN_PROFILE_OPTION) or "").strip()
+    if not enabled:
+        if main:
+            raise MetadataProfileError(
+                f"The main metadata profile '{main}' is set ({MAIN_PROFILE_OPTION}) "
+                f"but no metadata profile is enabled ({METADATA_PROFILES_OPTION})"
+            )
+        return None
     if not main:
         return enabled[0]
     if main not in enabled:
@@ -98,7 +103,21 @@ def rdf_profiles_of(config: Mapping, name: str) -> List[str]:
 
 
 def installed_rdf_profiles() -> Set[str]:
-    return {entry_point.name for entry_point in entry_points(group=RDF_PROFILES_ENTRY_POINT_GROUP)}
+    try:
+        found = entry_points(group=RDF_PROFILES_ENTRY_POINT_GROUP)
+    except TypeError:
+        # Python 3.8 and 3.9: entry_points() takes no group and returns a dict of groups
+        found = entry_points().get(RDF_PROFILES_ENTRY_POINT_GROUP, [])
+    return {entry_point.name for entry_point in found}
+
+
+def _check_installed(chain: List[str], installed: Set[str], where: str) -> None:
+    missing = [name for name in chain if name not in installed]
+    if missing:
+        raise MetadataProfileError(
+            f"{where} names RDF profiles that are not installed: "
+            f"{', '.join(missing)}. Installed: {', '.join(sorted(installed))}"
+        )
 
 
 def _text(source_config: Mapping, key: str) -> Optional[str]:
@@ -113,6 +132,13 @@ def _text(source_config: Mapping, key: str) -> Optional[str]:
     return value.strip() or None
 
 
+def _installed_chain(config: Mapping, name: str, installed: Optional[Set[str]]) -> List[str]:
+    chain = rdf_profiles_of(config, name)
+    if installed is not None:
+        _check_installed(chain, installed, PACK_RDF_PROFILES_OPTION.format(name=name))
+    return chain
+
+
 def resolve_source_profile(
     source_config: Mapping,
     config: Mapping,
@@ -121,9 +147,9 @@ def resolve_source_profile(
     """
     The profile a harvest source uses, from its config JSON (already a dict) and the CKAN config.
 
-    ``installed`` is the set of installed RDF profile names. When given, the legacy ``profile``
-    key is checked against it; leave it out at run time, where the parser reports an unknown
-    name itself.
+    ``installed`` is the set of installed RDF profile names. When given, the RDF profiles of the
+    resolved chain (the legacy ``profile`` key, or those the deployment configures for a metadata
+    profile) are checked against it; without it the parser reports an unknown name itself.
 
     Raises MetadataProfileError, with a message naming the enabled profiles where that helps.
     """
@@ -138,14 +164,9 @@ def resolve_source_profile(
         )
 
     if rdf_profile:
-        chain = rdf_profile.split()
+        chain = _names(rdf_profile)
         if installed is not None:
-            missing = [name for name in chain if name not in installed]
-            if missing:
-                raise MetadataProfileError(
-                    f"'{SOURCE_RDF_PROFILE_KEY}' names RDF profiles that are not installed: "
-                    f"{', '.join(missing)}. Installed: {', '.join(sorted(installed))}"
-                )
+            _check_installed(chain, installed, f"'{SOURCE_RDF_PROFILE_KEY}'")
         return ResolvedProfile(None, chain, ORIGIN_RDF_PROFILE)
 
     enabled = enabled_profiles(config)
@@ -158,12 +179,14 @@ def resolve_source_profile(
                 f"Enabled: {listed}"
             )
         return ResolvedProfile(
-            metadata_profile, rdf_profiles_of(config, metadata_profile), ORIGIN_METADATA_PROFILE
+            metadata_profile,
+            _installed_chain(config, metadata_profile, installed),
+            ORIGIN_METADATA_PROFILE,
         )
 
     main = main_profile(config)
     if main:
-        return ResolvedProfile(main, rdf_profiles_of(config, main), ORIGIN_DEFAULT)
+        return ResolvedProfile(main, _installed_chain(config, main, installed), ORIGIN_DEFAULT)
 
     # A deployment that never ran the profile generator: the chain every other path uses.
     return ResolvedProfile(None, _names(config.get(RDF_PROFILES_OPTION)), ORIGIN_DEFAULT)

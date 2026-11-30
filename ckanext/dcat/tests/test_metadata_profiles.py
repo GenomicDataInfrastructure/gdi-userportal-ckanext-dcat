@@ -194,6 +194,61 @@ class TestDeploymentWithoutMetadataProfiles:
             resolve_source_profile({"metadata_profile": "gdi_current"}, self.CONFIG)
 
 
+class TestInstalledChains:
+    def test_a_pack_chain_that_is_not_installed_is_rejected_when_checked(self):
+        installed = INSTALLED - {"euro_health_dcat_ap_r8"}
+
+        with pytest.raises(MetadataProfileError, match="metadata_profiles.healthdcat_r8.rdf_profiles.*euro_health_dcat_ap_r8"):
+            resolve_source_profile({"metadata_profile": "healthdcat_r8"}, BOTH, installed)
+
+    def test_the_default_chain_is_checked_too(self):
+        installed = INSTALLED - {"euro_dcat_ap_nl"}
+
+        with pytest.raises(MetadataProfileError, match="euro_dcat_ap_nl"):
+            resolve_source_profile({}, BOTH, installed)
+
+    def test_an_installed_pack_chain_passes(self):
+        assert resolve_source_profile({}, BOTH, INSTALLED).rdf_profiles == GDI_CHAIN
+
+    def test_a_chain_is_not_checked_when_no_installed_set_is_given(self):
+        assert resolve_source_profile({"metadata_profile": "healthdcat_r8"}, BOTH).rdf_profiles == R8_CHAIN
+
+    def test_a_legacy_chain_may_use_commas(self):
+        resolved = resolve_source_profile({"profile": "euro_dcat_ap_3,euro_dcat_ap_nl"}, BOTH, INSTALLED)
+
+        assert resolved.rdf_profiles == ["euro_dcat_ap_3", "euro_dcat_ap_nl"]
+
+    def test_the_installed_profiles_are_read_from_the_entry_points(self):
+        from ckanext.dcat.metadata_profiles import installed_rdf_profiles
+
+        assert "euro_dcat_ap_3" in installed_rdf_profiles()
+
+    def test_the_installed_profiles_are_read_where_entry_points_takes_no_group(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from ckanext.dcat import metadata_profiles
+
+        def old_entry_points(**kwargs):
+            if kwargs:
+                raise TypeError("entry_points() got an unexpected keyword argument 'group'")
+            return {"ckan.rdf.profiles": [SimpleNamespace(name="euro_dcat_ap_3")], "other": []}
+
+        with mock.patch.object(metadata_profiles, "entry_points", old_entry_points):
+            assert metadata_profiles.installed_rdf_profiles() == {"euro_dcat_ap_3"}
+
+
+class TestMainWithoutEnabledProfiles:
+    def test_a_main_profile_without_any_enabled_profile_is_a_configuration_error(self):
+        config = {"ckanext.dcat.metadata_profiles.main": "gdi_current", "ckanext.dcat.rdf.profiles": "euro_dcat_ap_3"}
+
+        with pytest.raises(MetadataProfileError, match="no metadata profile is enabled"):
+            main_profile(config)
+
+    def test_no_main_and_no_enabled_profile_is_none(self):
+        assert main_profile({"ckanext.dcat.rdf.profiles": "euro_dcat_ap_3"}) is None
+
+
 class TestConfigValues:
     def test_a_list_valued_option_is_read_like_a_string(self):
         config = {**BOTH, "ckanext.dcat.metadata_profiles": ["healthdcat_r8", "gdi_current"]}
