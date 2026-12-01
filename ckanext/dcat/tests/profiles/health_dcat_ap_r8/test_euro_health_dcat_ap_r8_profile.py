@@ -2486,6 +2486,88 @@ class TestQualityAnnotationIris:
         assert any("not an http(s) IRI" in r.getMessage() for r in caplog.records)
 
 
+class TestQualityAnnotationBodyAndTarget:
+    """The CKAN field holds one body and one target. What the source gives beyond that is said in the log,
+    as it is for the motivation, and an annotation that cannot be read is not dropped silently."""
+
+    TTL = PREFIXES + """
+@prefix dqv: <http://www.w3.org/ns/dqv#> .
+@prefix oa: <http://www.w3.org/ns/oa#> .
+<http://example.org/dataset> a dcat:Dataset ;
+    dqv:hasQualityAnnotation [ a oa:Annotation ; %s ] .
+"""
+    TARGET = "oa:hasTarget <http://example.org/dataset>"
+    BODY = "oa:hasBody <https://quality.example.org/certificates/1>"
+
+    def read(self, statements, caplog, profile_class=EuropeanHealthDCATAPProfile):
+        with caplog.at_level(logging.WARNING):
+            dataset = parse(self.TTL % statements, profile_class)
+        return dataset.get("quality_annotation"), [r.getMessage() for r in caplog.records]
+
+    @pytest.mark.parametrize("profile_class", [EuropeanHealthDCATAPProfile, EuropeanHealthDCATAPR8Profile])
+    @pytest.mark.parametrize(
+        "bodies",
+        [
+            "oa:hasBody <https://quality.example.org/certificates/2> , <https://quality.example.org/certificates/1>",
+            "oa:hasBody <https://quality.example.org/certificates/1> , <https://quality.example.org/certificates/2>",
+        ],
+    )
+    def test_several_bodies_keep_the_same_one_and_say_what_is_dropped(self, bodies, profile_class, caplog):
+        (annotation,), messages = self.read(f"{bodies} ; {self.TARGET}", caplog, profile_class)
+
+        assert annotation["body"] == "https://quality.example.org/certificates/1"
+        (message,) = [m for m in messages if "oa:hasBody" in m]
+        assert "certificates/1" in message and "certificates/2" in message
+
+    @pytest.mark.parametrize(
+        "targets",
+        [
+            "oa:hasTarget <http://example.org/t2> , <http://example.org/t1>",
+            "oa:hasTarget <http://example.org/t1> , <http://example.org/t2>",
+        ],
+    )
+    def test_several_targets_keep_the_same_one_and_say_what_is_dropped(self, targets, caplog):
+        (annotation,), messages = self.read(f"{self.BODY} ; {targets}", caplog)
+
+        assert annotation["target"] == "http://example.org/t1"
+        (message,) = [m for m in messages if "oa:hasTarget" in m]
+        assert "t1" in message and "t2" in message
+
+    def test_a_body_that_is_not_an_iri_is_said_not_to_be_read_next_to_one_that_is(self, caplog):
+        (annotation,), messages = self.read(
+            f'oa:hasBody "text" , <https://quality.example.org/certificates/1> ; {self.TARGET}', caplog
+        )
+
+        assert annotation["body"] == "https://quality.example.org/certificates/1"
+        assert any("oa:hasBody" in m and "not an http(s) IRI" in m for m in messages)
+
+    @pytest.mark.parametrize(
+        ["statements", "missing"],
+        [
+            (f'oa:hasBody "text" ; {TARGET}', "body"),
+            (f"oa:hasBody <urn:example:body> ; {TARGET}", "body"),
+            (BODY, "target"),
+            ('oa:hasBody "text"', "body and target"),
+        ],
+    )
+    def test_an_annotation_without_a_usable_body_or_target_is_dropped_with_a_warning(
+        self, statements, missing, caplog
+    ):
+        annotations, messages = self.read(statements, caplog)
+
+        assert not annotations
+        assert any(f"without an http(s) IRI as its {missing}; it is not read" in m for m in messages)
+
+    def test_one_body_and_one_target_give_no_warning(self, caplog):
+        (annotation,), messages = self.read(f"{self.BODY} ; {self.TARGET}", caplog)
+
+        assert annotation == {
+            "body": "https://quality.example.org/certificates/1",
+            "target": "http://example.org/dataset",
+        }
+        assert messages == []
+
+
 class TestWhitespaceOnlyContactPages:
     CONTACT_PAGE = PREFIXES + """
 @prefix cv: <http://data.europa.eu/m8g/> .

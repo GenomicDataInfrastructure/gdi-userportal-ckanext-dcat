@@ -156,39 +156,28 @@ class EuropeanHealthDCATAPProfile(EuropeanDCATAP3Profile):
 
             # The body and the target are IRIs. Read as such, not through _object_value, which gives the
             # rdfs:label of an IRI that has one and so loses the IRI.
-            body = self._http_iri(annotation_ref, OA.hasBody)
+            body = self._single_http_iri(annotation_ref, OA.hasBody, "oa:hasBody")
             if body:
                 annotation_dict["body"] = body
 
-            target = self._http_iri(annotation_ref, OA.hasTarget)
+            target = self._single_http_iri(annotation_ref, OA.hasTarget, "oa:hasTarget")
             if target:
                 annotation_dict["target"] = target
 
             # Only include the annotation if both body and target are valid URIs
-            if "body" not in annotation_dict or "target" not in annotation_dict:
+            missing = [key for key in ("body", "target") if key not in annotation_dict]
+            if missing:
+                log.warning(
+                    "%s is a quality annotation without an http(s) IRI as its %s; it is not read",
+                    annotation_ref,
+                    " and ".join(missing),
+                )
                 continue
 
-            # The motivation is an IRI (the range of oa:motivatedBy). A literal is ignored. oa:motivatedBy
-            # allows several: the first IRI by text is kept, so it is the same on every harvest.
-            motivations = sorted(self.g.objects(annotation_ref, OA.motivatedBy), key=str)
-            iris = [m for m in motivations if self._is_http_iri(m)]
-            for motivation in motivations:
-                if motivation not in iris:
-                    log.warning(
-                        "%s has oa:motivatedBy %r, which is not an http(s) IRI; it is not read",
-                        annotation_ref,
-                        str(motivation),
-                    )
-            if iris:
-                annotation_dict["motivated_by"] = str(iris[0])
-                if len(iris) > 1:
-                    log.warning(
-                        "%s has %d oa:motivatedBy IRIs but only one is read: %s is kept, dropped: %s",
-                        annotation_ref,
-                        len(iris),
-                        iris[0],
-                        ", ".join(str(iri) for iri in iris[1:]),
-                    )
+            # The motivation is an IRI (the range of oa:motivatedBy). A literal is ignored.
+            motivation = self._single_http_iri(annotation_ref, OA.motivatedBy, "oa:motivatedBy")
+            if motivation:
+                annotation_dict["motivated_by"] = motivation
 
             quality_annotation.append(annotation_dict)
 
@@ -198,10 +187,28 @@ class EuropeanHealthDCATAPProfile(EuropeanDCATAP3Profile):
     def _is_http_iri(node):
         return isinstance(node, URIRef) and str(node).startswith(("http://", "https://"))
 
-    def _http_iri(self, subject, predicate):
-        """The first object of the property that is an http(s) IRI, by text; None when there is none."""
-        iris = sorted(str(o) for o in self.g.objects(subject, predicate) if self._is_http_iri(o))
-        return iris[0] if iris else None
+    def _single_http_iri(self, subject, predicate, label):
+        """
+        The one http(s) IRI of a property that the CKAN field holds a single value of; None when there is none.
+
+        The property allows several values: the first IRI by text is kept, so it is the same on every harvest.
+        A value that is not an http(s) IRI, and every IRI after the first, is not read, and the log says so.
+        """
+        values = sorted(self.g.objects(subject, predicate), key=str)
+        iris = [value for value in values if self._is_http_iri(value)]
+        for value in values:
+            if value not in iris:
+                log.warning("%s has %s %r, which is not an http(s) IRI; it is not read", subject, label, str(value))
+        if len(iris) > 1:
+            log.warning(
+                "%s has %d %s IRIs but only one is read: %s is kept, dropped: %s",
+                subject,
+                len(iris),
+                label,
+                iris[0],
+                ", ".join(str(iri) for iri in iris[1:]),
+            )
+        return str(iris[0]) if iris else None
 
     def _parse_retention_period(self, subject_ref):
         """
