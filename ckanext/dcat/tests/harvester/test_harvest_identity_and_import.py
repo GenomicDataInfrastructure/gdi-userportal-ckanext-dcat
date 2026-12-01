@@ -4,7 +4,8 @@ dataset and with a value CKAN rejects:
 
 * two sources that publish the same dataset URI each keep their own dataset;
 * a second harvest of a source updates its dataset;
-* a dataset that has the guid but that no source imported is adopted, not duplicated;
+* a source that is deleted (and not cleared) and created again adopts the datasets of the old one instead of
+  duplicating them; a dataset that an active source imported, or that no source imported (made by hand), is not taken;
 * a value CKAN rejects (a resource size that is not an integer) is left out and reported, and the report
   is kept when a later step of the import fails.
 """
@@ -115,21 +116,47 @@ class TestIdentityAndImport(FunctionalHarvestTest):
         assert len(current) == 1 and current[0].package_id == package_id
 
     @responses.activate
-    def test_a_dataset_with_the_guid_that_no_source_imported_is_adopted_and_not_duplicated(self):
+    def test_a_source_deleted_without_clearing_and_created_again_adopts_its_datasets(self):
+        # ckanext-harvest only flags a deleted source as inactive and keeps its harvest objects
+        self._serve(FIRST_URL, PLAIN)
+        first = self._source(FIRST_URL, "first-source")
+        self._run_full_job(first["id"])
+        self._run_jobs(first["id"])  # finishes the first job
+        original = _guid_objects(first["id"])[0].package_id
+
+        helpers.call_action("harvest_source_delete", {}, id=first["id"])
+        again = self._source(FIRST_URL, "first-source-again")
+        self._run_full_job(again["id"])
+
+        assert [dataset.id for dataset in _datasets()] == [original]
+        assert _guid_objects(again["id"])[0].package_id == original
+
+    @responses.activate
+    def test_a_dataset_that_no_source_imported_is_not_taken_over(self):
+        # made by hand, or through the API or the CLI: the harvest must not overwrite or move it
         self._add_responses_solr_passthru()
+        user = helpers.call_action("get_site_user")
+        organization = helpers.call_action("organization_create", {"user": user["name"]}, name="org-of-the-hand")
+        other = helpers.call_action("organization_create", {"user": user["name"]}, name="org-of-the-source")
         manual = helpers.call_action(
             "package_create",
             name="made-by-hand",
-            title="Example dataset 1",
+            title="Made by hand",
+            owner_org=organization["id"],
             extras=[{"key": "guid", "value": DATASET_URI}],
         )
         self._serve(FIRST_URL, PLAIN)
-        first = self._source(FIRST_URL, "first-source")
+        first = self._create_harvest_source(
+            FIRST_URL, name="first-source", title="first-source", owner_org=other["id"]
+        )
 
         self._run_full_job(first["id"])
 
-        assert _datasets().count() == 1
-        assert _guid_objects(first["id"])[0].package_id == manual["id"]
+        untouched = helpers.call_action("package_show", id=manual["id"])
+        assert untouched["title"] == "Made by hand" and untouched["owner_org"] == organization["id"]
+        # the harvest made a dataset of its own next to it
+        assert _datasets().count() == 2
+        assert _guid_objects(first["id"])[0].package_id != manual["id"]
 
     @responses.activate
     def test_a_dataset_that_another_source_imported_is_not_adopted(self):

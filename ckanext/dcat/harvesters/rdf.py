@@ -11,7 +11,7 @@ import ckan.model as model
 
 import ckan.lib.plugins as lib_plugins
 
-from ckanext.harvest.model import HarvestObject, HarvestObjectExtra
+from ckanext.harvest.model import HarvestObject, HarvestObjectExtra, HarvestSource
 from ckanext.harvest.logic.schema import unicode_safe
 from ckanext.dcat.harvesters.base import DCATHarvester
 from ckanext.dcat.harvesters.invalid_values import call_dropping_invalid_values
@@ -522,20 +522,32 @@ class DCATRDFHarvester(DCATHarvester):
         if existing:
             return existing
 
-        # A dataset that has the guid but that no harvest source imported (the source was deleted and
-        # created again, or the datasets were made by hand): adopt it instead of creating a duplicate.
-        # One that another source imported is never taken over.
+        # A dataset that has the guid and that was imported only by harvest sources that were deleted
+        # (a source deleted and created again, which has none of its own harvest objects yet): adopt it
+        # instead of creating a duplicate. ckanext-harvest keeps the harvest objects of a deleted source and
+        # only flags the source as inactive, so those are the datasets to look at.
+        # Never taken over: a dataset that an active source imported, and a dataset that no harvest source
+        # imported, such as one made by hand or through the API.
         # The guid extra is looked up as the harvesters do on every CKAN version (the package_extra table
         # before CKAN 2.12, the extras column of the package after it).
         with_the_guid = [row.id for row in self._read_datasets_from_db(str(guid))]
         if not with_the_guid:
             return None
 
-        owned = model.Session.query(HarvestObject.package_id).filter(HarvestObject.package_id.isnot(None))
+        def imported_by(sources_filter):
+            return model.Session.query(HarvestObject.package_id).\
+                join(HarvestSource, HarvestSource.id == HarvestObject.harvest_source_id).\
+                filter(HarvestObject.package_id.isnot(None)).\
+                filter(sources_filter)
+
+        # The flag is nullable and defaults to True: only an explicit False is a deleted source
+        of_deleted_sources = imported_by(HarvestSource.active.is_(False))
+        of_active_sources = imported_by(HarvestSource.active.isnot(False))
         orphans = model.Session.query(model.Package).\
             filter(model.Package.id.in_(with_the_guid)).\
             filter(model.Package.state == 'active').\
-            filter(~model.Package.id.in_(owned))
+            filter(model.Package.id.in_(of_deleted_sources)).\
+            filter(~model.Package.id.in_(of_active_sources))
 
         if is_series:
             orphans = orphans.filter(model.Package.type == 'dataset_series')

@@ -41,9 +41,12 @@ When serializing, your Catalog will expose the harvested Catalog using the `dct:
 
 Each harvest source owns its datasets and dataset series. The harvester finds the dataset of a `guid` through the
 harvest objects of that source, so two sources that publish the same dataset URI each keep their own dataset and
-neither overwrites the other. A dataset that has the `guid` as an extra but that no harvest source imported (the source
-was deleted and created again, or the dataset was made by hand) is adopted by the first source that harvests the
-guid, instead of being created a second time. A dataset that another source imported is never taken over.
+neither overwrites the other. When a source is deleted and created again, the new source has none of the harvest objects
+of the old one, so a dataset that has the `guid` as an extra and that was imported only by deleted sources is adopted
+by the first source that harvests the guid, instead of being created a second time. (Deleting a source in CKAN only
+flags it as inactive and keeps its harvest objects; clearing it first removes its datasets, so there is nothing left to
+adopt.) A dataset that an active source imported is never taken over, and neither is a dataset that no harvest source
+imported, such as one made by hand or through the API: the harvest creates its own dataset next to it.
 
 ### Values CKAN rejects
 
