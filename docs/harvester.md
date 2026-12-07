@@ -41,12 +41,19 @@ When serializing, your Catalog will expose the harvested Catalog using the `dct:
 
 Each harvest source owns its datasets and dataset series. The harvester finds the dataset of a `guid` through the
 harvest objects of that source, so two sources that publish the same dataset URI each keep their own dataset and
-neither overwrites the other. When a source is deleted and created again, the new source has none of the harvest objects
-of the old one, so a dataset that has the `guid` as an extra and that was imported only by deleted sources is adopted
-by the first source that harvests the guid, instead of being created a second time. (Deleting a source in CKAN only
-flags it as inactive and keeps its harvest objects; clearing it first removes its datasets, so there is nothing left to
-adopt.) A dataset that an active source imported is never taken over, and neither is a dataset that no harvest source
-imported, such as one made by hand or through the API: the harvest creates its own dataset next to it.
+neither overwrites the other.
+
+A source can lose its harvest objects while its datasets stay: when it is deleted and created again (CKAN only flags a
+deleted source as inactive, and keeps its objects, but the new source has none of them), and when its history is cleared
+(`ckan harvester source clear-history` without `-k`, or the `harvest_source_job_history_clear` action, deletes every harvest
+object of the source and keeps its datasets; without a source id it does this for all sources). In both cases the
+harvester adopts a dataset instead of creating it a second time when the dataset has the `guid` as an extra, **belongs to the
+organization of the source**, and no active source imported it. Adopting means the next harvest updates it.
+
+Never adopted: a dataset that an active source imported, and a dataset of another organization, so an unrelated source that
+publishes the same URI creates a dataset of its own. Note that a dataset made by hand or through the API in the same
+organization, with the same `guid` extra and never imported by a source, cannot be told from a dataset whose history was
+cleared, and is adopted too.
 
 ### Values CKAN rejects
 

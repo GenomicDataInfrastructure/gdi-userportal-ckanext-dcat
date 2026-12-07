@@ -4,8 +4,9 @@ dataset and with a value CKAN rejects:
 
 * two sources that publish the same dataset URI each keep their own dataset;
 * a second harvest of a source updates its dataset;
-* a source that is deleted (and not cleared) and created again adopts the datasets of the old one instead of
-  duplicating them; a dataset that an active source imported, or that no source imported (made by hand), is not taken;
+* a source that is deleted (and not cleared) and created again, or whose history was cleared, adopts the datasets
+  of the same organization that no active source imported instead of duplicating them; a dataset that an active
+  source imported, or one of another organization, is not taken;
 * a value CKAN rejects (a resource size that is not an integer) is left out and reported, and the report
   is kept when a later step of the import fails.
 """
@@ -170,6 +171,86 @@ class TestIdentityAndImport(FunctionalHarvestTest):
 
         owned_by_first = _guid_objects(first["id"])[0].package_id
         assert _guid_objects(second["id"])[0].package_id != owned_by_first
+
+    def _organisations(self, *names):
+        user = helpers.call_action("get_site_user")
+        return [helpers.call_action("organization_create", {"user": user["name"]}, name=name) for name in names]
+
+    @pytest.mark.parametrize("keep_current", [False, True])
+    @responses.activate
+    def test_a_source_whose_history_was_cleared_updates_its_datasets(self, keep_current):
+        # ckan harvester source clear-history (without -k) deletes every harvest object of the source and keeps
+        # its datasets: nothing but the guid extra says which dataset belongs to which guid any more
+        self._add_responses_solr_passthru()
+        (organization,) = self._organisations("org-of-the-source")
+        self._serve(FIRST_URL, PLAIN)
+        first = self._create_harvest_source(FIRST_URL, name="first-source", title="first-source", owner_org=organization["id"])
+        self._run_full_job(first["id"])
+        self._run_jobs(first["id"])
+        original = _guid_objects(first["id"])[0].package_id
+
+        helpers.call_action("harvest_source_job_history_clear", {}, id=first["id"], keep_current=keep_current)
+        self._run_full_job(first["id"])
+
+        assert [dataset.id for dataset in _datasets()] == [original]
+        assert [o.package_id for o in _guid_objects(first["id"]) if o.current] == [original]
+
+    @responses.activate
+    def test_an_unrelated_source_of_another_organisation_does_not_adopt_the_datasets_of_a_deleted_source(self):
+        self._add_responses_solr_passthru()
+        org_a, org_b = self._organisations("org-a", "org-b")
+        self._serve(FIRST_URL, PLAIN.replace("Example dataset 1", "Published by A"))
+        self._serve(SECOND_URL, PLAIN.replace("Example dataset 1", "Published by B"))
+        first = self._create_harvest_source(FIRST_URL, name="first-source", title="first-source", owner_org=org_a["id"])
+        self._run_full_job(first["id"])
+        self._run_jobs(first["id"])
+        original = _guid_objects(first["id"])[0].package_id
+        helpers.call_action("harvest_source_delete", {}, id=first["id"])
+        second = self._create_harvest_source(SECOND_URL, name="second-source", title="second-source", owner_org=org_b["id"])
+
+        self._run_full_job(second["id"])
+
+        untouched = helpers.call_action("package_show", id=original)
+        assert untouched["title"] == "Published by A" and untouched["owner_org"] == org_a["id"]
+        assert _datasets().count() == 2
+        assert _guid_objects(second["id"])[0].package_id != original
+
+    @responses.activate
+    def test_a_dataset_of_the_same_organisation_that_no_active_source_imported_is_adopted(self):
+        # the price of the clear-history case above: a dataset with the guid that has no harvest object
+        # looks the same whether its history was cleared or someone made it by hand in the same organisation
+        self._add_responses_solr_passthru()
+        (organization,) = self._organisations("org-of-both")
+        user = helpers.call_action("get_site_user")
+        manual = helpers.call_action(
+            "package_create",
+            {"user": user["name"]},
+            name="made-by-hand",
+            title="Made by hand",
+            owner_org=organization["id"],
+            extras=[{"key": "guid", "value": DATASET_URI}],
+        )
+        self._serve(FIRST_URL, PLAIN)
+        first = self._create_harvest_source(FIRST_URL, name="first-source", title="first-source", owner_org=organization["id"])
+
+        self._run_full_job(first["id"])
+
+        assert [dataset.id for dataset in _datasets()] == [manual["id"]]
+        assert helpers.call_action("package_show", id=manual["id"])["title"] == "Example dataset 1"
+
+    @responses.activate
+    def test_a_dataset_that_an_active_source_of_the_same_organisation_imported_is_not_adopted(self):
+        self._add_responses_solr_passthru()
+        (organization,) = self._organisations("org-of-both")
+        self._serve(FIRST_URL, PLAIN)
+        self._serve(SECOND_URL, PLAIN)
+        first = self._create_harvest_source(FIRST_URL, name="first-source", title="first-source", owner_org=organization["id"])
+        self._run_full_job(first["id"])
+        second = self._create_harvest_source(SECOND_URL, name="second-source", title="second-source", owner_org=organization["id"])
+
+        self._run_full_job(second["id"])
+
+        assert _datasets().count() == 2
 
     @responses.activate
     def test_a_resource_size_that_is_not_an_integer_is_left_out_and_reported(self):
