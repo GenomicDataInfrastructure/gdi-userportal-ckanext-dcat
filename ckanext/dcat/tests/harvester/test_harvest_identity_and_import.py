@@ -7,9 +7,12 @@ dataset and with a value CKAN rejects:
 * a source that is deleted (and not cleared) and created again, or whose history was cleared, adopts the datasets
   of the same organization that no active source imported instead of duplicating them; a dataset that an active
   source imported, or one of another organization, is not taken;
-* a value CKAN rejects (a resource size that is not an integer) is left out and reported, and the report
-  is kept when a later step of the import fails.
+* a dataset with a value CKAN rejects is rejected, and its last good version stays, unless the source sets
+  `drop_invalid_values`: then the value is left out and reported, and the report is kept when a later step of the
+  import fails.
 """
+import json
+
 import pytest
 import responses
 from unittest.mock import patch
@@ -49,6 +52,11 @@ BAD_SIZE = CATALOG % {
 }
 
 
+def _with_version(version):
+    catalog = CATALOG.replace("<rdf:RDF ", '<rdf:RDF xmlns:owl="http://www.w3.org/2002/07/owl#" ', 1)
+    return catalog % {"uri": DATASET_URI, "distribution": "<owl:versionInfo>%s</owl:versionInfo>" % version}
+
+
 def _datasets():
     return model.Session.query(model.Package).filter(model.Package.type == "dataset", model.Package.state == "active")
 
@@ -71,6 +79,11 @@ class TestIdentityAndImport(FunctionalHarvestTest):
 
     def _source(self, url, name):
         return self._create_harvest_source(url, name=name, title=name)
+
+    def _source_dropping_invalid_values(self, url, name):
+        return self._create_harvest_source(
+            url, name=name, title=name, config=json.dumps({"drop_invalid_values": True})
+        )
 
     @responses.activate
     def test_two_sources_with_the_same_dataset_uri_each_keep_their_own_dataset(self):
@@ -253,9 +266,53 @@ class TestIdentityAndImport(FunctionalHarvestTest):
         assert _datasets().count() == 2
 
     @responses.activate
-    def test_a_resource_size_that_is_not_an_integer_is_left_out_and_reported(self):
+    def test_a_resource_size_that_is_not_an_integer_is_left_out_without_a_report_by_default(self):
         self._serve(FIRST_URL, BAD_SIZE)
         first = self._source(FIRST_URL, "first-source")
+
+        self._run_full_job(first["id"])
+
+        (harvest_object,) = _guid_objects(first["id"])
+        package = helpers.call_action("package_show", id=harvest_object.package_id)
+        (resource,) = package["resources"]
+        assert not resource.get("size")
+        assert not harvest_object.errors
+
+    @responses.activate
+    def test_a_dataset_that_does_not_validate_is_rejected_by_default_and_its_last_good_version_stays(self):
+        self._serve(FIRST_URL, _with_version("1.0"))
+        first = self._source(FIRST_URL, "first-source")
+        self._run_full_job(first["id"])
+        self._run_jobs(first["id"])
+        (harvest_object,) = _guid_objects(first["id"])
+        assert helpers.call_action("package_show", id=harvest_object.package_id)["version"] == "1.0"
+
+        responses.reset()
+        self._serve(FIRST_URL, _with_version("2." + "0" * 120))
+        self._run_full_job(first["id"], num_objects=1)
+
+        package = helpers.call_action("package_show", id=harvest_object.package_id)
+        assert package["version"] == "1.0"
+        errors = [error.message for obj in _guid_objects(first["id"]) for error in obj.errors]
+        assert errors and not any(m.startswith(WARNING_PREFIX) for m in errors)
+
+    @responses.activate
+    def test_a_source_that_drops_invalid_values_imports_the_dataset_without_them_and_reports_them(self):
+        self._serve(FIRST_URL, _with_version("2." + "0" * 120))
+        first = self._source_dropping_invalid_values(FIRST_URL, "first-source")
+
+        self._run_full_job(first["id"])
+
+        (harvest_object,) = _guid_objects(first["id"])
+        package = helpers.call_action("package_show", id=harvest_object.package_id)
+        assert not package.get("version")
+        messages = [error.message for error in harvest_object.errors]
+        assert len(messages) == 1 and messages[0].startswith(WARNING_PREFIX) and "version" in messages[0]
+
+    @responses.activate
+    def test_a_resource_size_that_is_not_an_integer_is_left_out_and_reported_when_the_source_drops_invalid_values(self):
+        self._serve(FIRST_URL, BAD_SIZE)
+        first = self._source_dropping_invalid_values(FIRST_URL, "first-source")
 
         self._run_full_job(first["id"])
 
@@ -271,7 +328,7 @@ class TestIdentityAndImport(FunctionalHarvestTest):
     @responses.activate
     def test_the_report_is_kept_when_a_plugin_fails_after_the_import(self):
         self._serve(FIRST_URL, BAD_SIZE)
-        first = self._source(FIRST_URL, "first-source")
+        first = self._source_dropping_invalid_values(FIRST_URL, "first-source")
 
         with patch.object(test_harvester.TestRDFHarvester, "after_create", lambda self, *args: "plugin failed"):
             self._run_full_job(first["id"])

@@ -57,18 +57,29 @@ cleared, and is adopted too.
 
 ### Values CKAN rejects
 
-A value that the dataset schema does not accept, for example a number of records that is not an integer, does not
-fail the whole dataset. The harvester imports the dataset without that value and saves one error on the harvest object
-that names each value it left out and what CKAN said about it (it starts with "Warning: imported without the invalid
-value"). Of a list of values only the items that the message quotes are left out, when it quotes any; if the dataset does
-not validate then, the whole list is left out. A value of a required field (`name`, `title`, `owner_org`) is never
-dropped: the dataset is then rejected as before.
+By default a dataset with a value that the dataset schema does not accept (a version longer than the schema allows, a
+malformed email) is rejected, as in CKAN: the error is saved on the harvest object and the dataset that is already
+there keeps its last good version.
 
-ckanext-harvest has no warning level, so such a dataset is imported but counts as one with an error in the status of
-the job and in the error emails.
+A source can ask for the dataset to be imported anyway, without that value. Set `drop_invalid_values` (`true` or
+`false`, nothing else is accepted) in the config of the source:
 
-A parser keeps a value that is not an integer only when it is created with `RDFParser(keep_invalid_values=True)`, as the
-RDF harvester does. Any other caller gets the value left out, as before. A harvester of your own that imports through
+    {"drop_invalid_values": true}
+
+The harvester then imports the dataset without that value and saves one error on the harvest object that names each
+value it left out and what CKAN said about it (it starts with "Warning: imported without the invalid value"). Of a list
+of values only the items that the message quotes are left out, when it quotes any; if the dataset does not validate
+then, the whole list is left out. A value of a required field (`name`, `title`, `owner_org`) is never dropped: the
+dataset is then rejected.
+
+Be aware that a dropped value also replaces the stored one: when a later harvest of the source leaves out a value that
+was valid before, the dataset loses it. ckanext-harvest has no warning level, so such a dataset is imported but counts
+as one with an error in the status of the job and in the error emails.
+
+A value that is not an integer (a number of records, a byte size) is always left out of a harvested dataset; it is only
+reported when the source sets `drop_invalid_values`. A parser keeps such a value only when it is created with
+`RDFParser(keep_invalid_values=True)`, which the RDF harvester does for such a source. Any other caller gets the value
+left out, as before. A harvester of your own that imports through
 [`call_dropping_invalid_values`](https://github.com/ckan/ckanext-dcat/blob/master/ckanext/dcat/harvesters/invalid_values.py)
 should create its parser that way.
 

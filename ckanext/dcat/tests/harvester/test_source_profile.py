@@ -118,13 +118,26 @@ def test_a_parser_that_cannot_load_its_profiles_is_reported_and_harvests_nothing
     assert "Unknown RDF profiles: x" in _gathered_error(harvester)
 
 
-def test_the_parser_of_a_harvest_keeps_invalid_values(harvester):
+@pytest.mark.parametrize("config, keeps", [(None, False), ({"drop_invalid_values": False}, False), ({"drop_invalid_values": True}, True)])
+def test_the_parser_of_a_harvest_keeps_invalid_values_only_for_a_source_that_drops_them(harvester, config, keeps):
     harvester._get_content_and_type = MagicMock(return_value=("<a> <b> <c> .", "text/turtle"))
     with patch("ckanext.dcat.harvesters.rdf.RDFParser") as parser:
         parser.return_value.parse.side_effect = __import__("ckanext.dcat.exceptions", fromlist=["x"]).RDFParserException("stop")
-        harvester.gather_stage(_job(None))
+        harvester.gather_stage(_job(config))
 
-    assert parser.call_args.kwargs["keep_invalid_values"] is True
+    assert parser.call_args.kwargs["keep_invalid_values"] is keeps
+
+
+@pytest.mark.parametrize("value", ["true", 1, "yes", None, []])
+def test_drop_invalid_values_must_be_a_boolean(harvester, value):
+    with pytest.raises(ValueError, match="drop_invalid_values"):
+        harvester.validate_config(json.dumps({"drop_invalid_values": value}))
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_drop_invalid_values_accepts_a_boolean(harvester, value):
+    config = json.dumps({"drop_invalid_values": value})
+    assert harvester.validate_config(config) == config
 
 
 @pytest.mark.parametrize("config", ["{not json", "[1, 2]", '"text"'])

@@ -27,6 +27,16 @@ from ckanext.dcat.interfaces import IDCATRDFHarvester
 log = logging.getLogger(__name__)
 
 
+# Source config key: import a dataset without the values CKAN rejects (see ckanext.dcat.harvesters.invalid_values).
+# Off by default: a dataset with a value that does not validate is rejected and its last good version stays.
+DROP_INVALID_VALUES_KEY = 'drop_invalid_values'
+
+
+def drops_invalid_values(source_config):
+    '''Whether the source asked for its datasets to be imported without the values CKAN rejects.'''
+    return isinstance(source_config, dict) and source_config.get(DROP_INVALID_VALUES_KEY) is True
+
+
 class DCATRDFHarvester(DCATHarvester):
 
     def info(self):
@@ -149,6 +159,9 @@ class DCATRDFHarvester(DCATHarvester):
             if rdf_format not in supported_formats:
                 raise ValueError('rdf_format should be one of: ' + ", ".join(supported_formats))
 
+        if DROP_INVALID_VALUES_KEY in source_config_obj and not isinstance(source_config_obj[DROP_INVALID_VALUES_KEY], bool):
+            raise ValueError('%s must be true or false' % DROP_INVALID_VALUES_KEY)
+
         # 'metadata_profile' (a profile pack) or 'profile' (a raw RDF profile chain), not both
         try:
             resolve_source_profile(source_config_obj, p.toolkit.config, installed_rdf_profiles())
@@ -245,8 +258,9 @@ class DCATRDFHarvester(DCATHarvester):
                 return []
 
             try:
-                # Values CKAN rejects are kept by the parser, so import_stage can leave them out and report them
-                parser = RDFParser(profiles=rdf_profiles or None, keep_invalid_values=True)
+                # A source that drops the values CKAN rejects has them kept by the parser, so that import_stage can
+                # leave them out and report them; without it a value that is not an integer is left out unreported
+                parser = RDFParser(profiles=rdf_profiles or None, keep_invalid_values=drops_invalid_values(source_config))
             except RDFProfileException as e:
                 # Raised here it would crash the consumer: report it on the job and harvest nothing
                 self._save_gather_error('Harvest source %s: %s' % (harvest_job.source.id, e), harvest_job)
@@ -372,6 +386,22 @@ class DCATRDFHarvester(DCATHarvester):
             p.toolkit.get_action('package_show')({}, {'id': existing.id}) if existing else None
         )
 
+        source_config = {}
+        try:
+            source_config = json.loads(harvest_object.source.config or '{}')
+        except ValueError:
+            pass
+        drop_invalid_values = drops_invalid_values(source_config)
+
+        def store_dataset(action_name, before_retry):
+            # Only a source that asked for it has the values CKAN rejects left out (and reported); otherwise a
+            # ValidationError is reported as an error of the object and the dataset is not stored or updated
+            action = p.toolkit.get_action(action_name)
+            if not drop_invalid_values:
+                action(context, dataset)
+                return None
+            return call_dropping_invalid_values(action, context, dataset, before_retry=before_retry)[1]
+
         def report_dropped_values(warning):
             # Saved as soon as the dataset is stored, so it is kept when a later step of the import fails
             if warning:
@@ -425,10 +455,7 @@ class DCATRDFHarvester(DCATHarvester):
                     if dataset:
                         save_reference()
 
-                        _, warning = call_dropping_invalid_values(
-                            p.toolkit.get_action('package_update'), context, dataset, before_retry=redo_bookkeeping
-                        )
-                        report_dropped_values(warning)
+                        report_dropped_values(store_dataset('package_update', redo_bookkeeping))
                     else:
                         log.info('Ignoring dataset %s' % existing_dataset['name'])
                         return 'unchanged'
@@ -467,13 +494,9 @@ class DCATRDFHarvester(DCATHarvester):
                     if dataset:
                         save_reference(defer_constraints=True)
 
-                        _, warning = call_dropping_invalid_values(
-                            p.toolkit.get_action('package_create'),
-                            context,
-                            dataset,
-                            before_retry=lambda: redo_bookkeeping(defer_constraints=True)
+                        report_dropped_values(
+                            store_dataset('package_create', lambda: redo_bookkeeping(defer_constraints=True))
                         )
-                        report_dropped_values(warning)
                     else:
                         log.info('Ignoring dataset %s' % name)
                         return 'unchanged'
