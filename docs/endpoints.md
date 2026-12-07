@@ -52,6 +52,11 @@ You can specify the profile by using the `profiles=<profile1>,<profile2>` query 
 * [https://opendata.swiss/en/dataset/verbreitung-der-steinbockkolonien.xml?profiles=euro_dcat_ap](https://opendata.swiss/en/dataset/verbreitung-der-steinbockkolonien.xml?profiles=euro_dcat_ap)
 * [https://opendata.swiss/en/dataset/verbreitung-der-steinbockkolonien.jsonld?profiles=schemaorg](https://opendata.swiss/en/dataset/verbreitung-der-steinbockkolonien.jsonld?profiles=schemaorg)
 
+Without the parameter the dataset is serialized with the profiles of [`ckanext.dcat.rdf.profiles`](configuration.md#ckanextdcatrdfprofiles)
+(or the default ones). The export does not follow the [metadata profile](configuration.md) of the harvest source a
+dataset came from: that profile only selects how a source is parsed, and the dataset does not store it. To get another
+chain, such as the R8 one, for a dataset, pass it in `profiles`.
+
 
 
 ## Catalog endpoint
@@ -67,6 +72,10 @@ This endpoint base path can be customized if necessary using the [`ckanext.dcat.
 The custom endpoint **must** start with a forward slash (`/`) and contain the `{_format}` placeholder.
 
 The extension determines the RDF serialization format from the extension, as for the dataset endpoint.
+
+Two harvest sources may publish the same dataset URI, and each keeps its own dataset in CKAN. The catalog is one RDF
+graph, so datasets with the same URI become one node in it and carry the values of both. Give the datasets of a
+catalogue distinct URIs, or serialize them one by one, when that matters.
 
 * http://demo.ckan.org/catalog.rdf
 * http://demo.ckan.org/catalog.xml
