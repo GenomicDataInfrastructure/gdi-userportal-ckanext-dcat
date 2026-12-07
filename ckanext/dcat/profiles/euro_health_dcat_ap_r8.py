@@ -319,14 +319,20 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
 
     # --- agents: every health agent has exactly one cv:contactPoint ---------------------
 
-    def _agents_details(self, subject, predicate):
+    def _agents_details(self, subject, predicate, *args, **kwargs):
         """
         R8 puts the email and the contact page of an agent on a cv:ContactPoint, and the
         publisher note on dct:description. The flat vcard and foaf terms of HealthDCAT-AP
         are still read, for agents that carry them.
+
+        The extra arguments are those of the parent method, which calls itself (with
+        ``_visited`` and ``_depth``) in newer versions of ckanext-dcat and skips the agents it
+        has visited: the agents are paired with their nodes without those.
         """
-        agents = super()._agents_details(subject, predicate)
-        for agent, agent_ref in zip(agents, self.g.objects(subject, predicate)):
+        agents = super()._agents_details(subject, predicate, *args, **kwargs)
+        visited = kwargs.get("_visited") or ()
+        agent_refs = [ref for ref in self.g.objects(subject, predicate) if ref not in visited]
+        for agent, agent_ref in zip(agents, agent_refs):
             self._read_contact_point(agent, agent_ref)
             self._match_the_contact_subfields_to_the_schema(agent)
             if predicate == DCT.publisher:
