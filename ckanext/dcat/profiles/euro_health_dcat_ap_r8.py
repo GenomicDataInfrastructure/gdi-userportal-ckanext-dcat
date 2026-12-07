@@ -106,6 +106,9 @@ SINGLE_VALUED = (
     (DCT.type, "dcat_type"),
     (DCAT.landingPage, "url"),
 )
+# Statement properties (0..n) whose CKAN field holds one text per language: several statements in one language
+# are joined, none is lost (see _object_value_multilingual). Every other multilingual property keeps one value.
+JOINED_PREDICATES = (DCT.provenance, DCAT.endpointDescription)
 # R8 gives these 0..*: lists when the loaded schema says so (the R8 pack), single-valued otherwise.
 LISTABLE = (
     ("url", DCAT.landingPage),
@@ -1120,9 +1123,13 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
     # --- text per language: every value is kept --------------------------------------------
 
     def _object_value_multilingual(self, subject, predicate):
-        """As the shared one, but values in the same language (two provenance statements, say) are all kept.
+        """As the shared one, but values in the same language are no longer left to the order of the graph.
 
-        They are joined, sorted, with a blank line, instead of the last one winning.
+        ``dct:provenance`` and ``dcat:endpointDescription`` are statements (0..n) and their CKAN field holds one
+        text per language, so their values in one language are joined, sorted, with a blank line: none of them is
+        lost. For every other property (a title, a description) the
+        first value by sort order is kept and the others are reported, as for ``SINGLE_VALUED``: joining would
+        publish a value that nobody wrote.
         """
         found = {}
         for value in self.g.objects(subject, predicate):
@@ -1142,9 +1149,22 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
 
         out = {}
         for lang, texts in found.items():
-            if len(texts) > 1:
-                log.warning("%s has %d values in language %r for %s; they are joined", subject, len(texts), lang, predicate)
-            out[lang] = "\n\n".join(sorted(texts))
+            ordered = sorted(texts)
+            if len(ordered) > 1 and predicate in JOINED_PREDICATES:
+                log.warning("%s has %d values in language %r for %s; they are joined", subject, len(ordered), lang, predicate)
+                out[lang] = "\n\n".join(ordered)
+                continue
+            if len(ordered) > 1:
+                log.warning(
+                    "%s has %d values in language %r for %s but the field holds one; only the first is kept (%r), dropped: %s",
+                    subject,
+                    len(ordered),
+                    lang,
+                    predicate,
+                    ordered[0],
+                    ", ".join(repr(text) for text in ordered[1:]),
+                )
+            out[lang] = ordered[0]
         for lang in self._form_languages or []:
             out.setdefault(lang, "")
         return out

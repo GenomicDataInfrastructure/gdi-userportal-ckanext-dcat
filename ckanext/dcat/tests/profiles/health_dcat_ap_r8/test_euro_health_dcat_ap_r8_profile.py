@@ -1435,6 +1435,28 @@ class TestEveryValuePerLanguageIsKept:
         assert provenance == {"en": "First statement\n\nSecond statement", "nl": "Eerste verklaring"}
         assert any("they are joined" in record.getMessage() for record in caplog.records)
 
+    @pytest.mark.parametrize("predicate", [DCT.title, DCT.description])
+    def test_other_properties_keep_the_first_value_by_sort_order_and_report_the_others(self, caplog, predicate):
+        ttl = PREFIXES + f"""
+        <http://example.org/dataset> a dcat:Dataset ; <{predicate}> "B second"@en , "A first"@en .
+        """
+        with caplog.at_level(logging.WARNING):
+            texts = _multilingual(ttl, predicate)
+
+        assert texts == {"en": "A first", "nl": ""}
+        messages = [record.getMessage() for record in caplog.records]
+        assert any("only the first is kept" in m and "'A first'" in m and "'B second'" in m for m in messages)
+        assert not any("they are joined" in m for m in messages)
+
+    def test_a_title_in_two_values_does_not_come_back_as_a_new_joined_value(self):
+        ttl = PREFIXES + '<http://example.org/dataset> a dcat:Dataset ; dct:title "B second"@en , "A first"@en .'
+        schema = {**SCHEMA, "dataset_fields": [*SCHEMA["dataset_fields"], _field("title_translated", validators="fluent_text")]}
+        parsed = parse(ttl, schema=schema)
+
+        again = serialize({"title_translated": parsed["title_translated"]}, schema=schema)
+
+        assert [t for t in values(again, DCT.title) if str(t)] == [Literal("A first", lang="en")]
+
     def test_one_value_per_language_is_unchanged_and_missing_form_languages_are_empty(self):
         ttl = PREFIXES + '<http://example.org/dataset> a dcat:Dataset ; dct:title "Title"@en .'
 
