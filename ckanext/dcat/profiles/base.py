@@ -445,8 +445,7 @@ class RDFProfile(object):
         A URL is either the object itself or, when the object is a blank node, the
         vcard:hasValue of that node. If there is none, returns an empty list.
 
-        A profile whose schema allows one contact page (HealthDCAT-AP R8) keeps the
-        first one of this list.
+        A profile whose schema allows one contact page can keep the first one of this list.
         """
         urls = set()
         for obj in self.g.objects(agent, VCARD.hasURL):
