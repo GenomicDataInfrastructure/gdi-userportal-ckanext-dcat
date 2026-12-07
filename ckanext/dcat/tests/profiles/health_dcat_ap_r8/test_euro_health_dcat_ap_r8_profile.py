@@ -2419,3 +2419,85 @@ class TestRoundTrips:
 
         for key in ("email", "telephone", "opening_hours"):
             assert parsed[key] == agent[key], key
+
+
+class TestAValueWithoutASchemeIsNotWrittenAsAnIri:
+    """Where a property takes an IRI, ``www.example.org`` must not become the relative IRI ``<www.example.org>``."""
+
+    BAD = "www.example.org/page"
+    GOOD = "https://example.org/page"
+
+    def _graph(self, site, value):
+        hours = [{"description_translated": {"en": "Weekdays"}, "frequency": [value]}]
+        sites = {
+            "contact page": lambda: serialize({"hdab": [{"uri": "http://example.org/a", "name": "A", "url": [value]}]}),
+            "opening hours frequency": lambda: serialize(
+                {"hdab": [{"uri": "http://example.org/a", "name": "A", "email": ["a@example.org"], "opening_hours": hours}]}
+            ),
+            "variable table url": lambda: serialize(
+                {"variables": [{"title_translated": {"en": "V"}, "tables": [{"url": value, "columns": []}]}]}
+            ),
+            "variable column property url": lambda: serialize(
+                {"variables": [{"title_translated": {"en": "V"}, "tables": [{"columns": [{"name": "c", "property_url": value}]}]}]}
+            ),
+            "access url": lambda: serialize(
+                {"resources": [{"id": "r1", "uri": str(DIST), "access_url": [value]}]}, schema=TestIrisFromCkanValuesAreCleaned.SCHEMA_WITH_LISTS
+            ),
+            "service documentation": lambda: serialize(
+                {"resources": [{"id": "r1", "uri": str(DIST), "access_services": [{"uri": "http://example.org/s", "documentation": [value]}]}]}
+            ),
+            "landing page": lambda: serialize({"url": [value]}, schema=listed_schema()),
+            "attribution agent": lambda: serialize({"qualified_attribution": [{"agent": [value], "role": ["http://example.org/role"]}]}),
+        }
+        return sites[site]()
+
+    SITES = [
+        "contact page",
+        "opening hours frequency",
+        "variable table url",
+        "variable column property url",
+        "access url",
+        "service documentation",
+        "landing page",
+        "attribution agent",
+    ]
+
+    @staticmethod
+    def _relative_iris(graph):
+        return [o for _, _, o in graph if isinstance(o, URIRef) and ":" not in str(o)]
+
+    @pytest.mark.parametrize("site", SITES)
+    def test_a_value_without_a_scheme_is_not_written_and_is_reported(self, site, caplog):
+        with caplog.at_level(logging.WARNING):
+            graph = self._graph(site, self.BAD)
+
+        assert not self._relative_iris(graph)
+        assert not any(self.BAD in str(o) for _, _, o in graph if isinstance(o, URIRef))
+        assert any(self.BAD in r.getMessage() and "is not an IRI" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.parametrize("site", SITES)
+    def test_a_value_with_a_scheme_is_written_and_not_reported(self, site, caplog):
+        with caplog.at_level(logging.WARNING):
+            graph = self._graph(site, self.GOOD)
+
+        assert URIRef(self.GOOD) in {o for _, _, o in graph}
+        assert not [r for r in caplog.records if "is not an IRI" in r.getMessage()]
+
+    def test_the_contact_url_of_the_shared_writer_follows_the_same_rule(self, caplog):
+        graph = Graph()
+        with caplog.at_level(logging.WARNING):
+            _profile(graph, EuropeanHealthDCATAPProfile)._add_contact_to_graph(
+                DATASET, DCAT.contactPoint, {"name": "C", "url": [self.BAD, self.GOOD]}
+            )
+
+        urls = {o for _, _, o in graph if isinstance(o, URIRef) and "page" in str(o)}
+        assert urls == {URIRef(self.GOOD)}
+        assert any(self.BAD in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.parametrize("key", ["access_url", "download_url"])
+    def test_a_single_valued_url_without_a_scheme_is_not_written_either(self, key, caplog):
+        with caplog.at_level(logging.WARNING):
+            graph = serialize({"resources": [{"id": "r1", "uri": str(DIST), key: self.BAD}]})
+
+        assert not self._relative_iris(graph)
+        assert any(self.BAD in r.getMessage() and "is not an IRI" in r.getMessage() for r in caplog.records)

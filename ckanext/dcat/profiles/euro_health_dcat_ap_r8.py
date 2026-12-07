@@ -6,7 +6,7 @@ from rdflib import DCAT, FOAF, PROV, RDF, RDFS, XSD, BNode, Literal, URIRef
 from rdflib.namespace import DCTERMS as DCT
 from rdflib.namespace import SKOS, Namespace
 
-from ckanext.dcat.profiles.base import SPDX, VCARD, CleanedURIRef, URIRefOrLiteral
+from ckanext.dcat.profiles.base import IRI_SCHEME, SPDX, VCARD, CleanedURIRef, URIRefOrLiteral
 from ckanext.dcat.profiles.r8_authority_codes import AUTHORITY_CODES
 from ckanext.dcat.utils import resource_uri
 from ckanext.dcat.profiles.euro_health_dcat_ap import (
@@ -22,7 +22,6 @@ log = logging.getLogger(__name__)
 # IRIs. What is read from the graph is taken as it is. What is written from a CKAN value goes through
 # CleanedURIRef, which encodes the characters that are not allowed in an IRI (a space, say) instead of
 # writing a term that cannot be serialized.
-IRI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 HEX_BINARY = re.compile(r"^(?:[0-9a-fA-F]{2})+$")
 HEX_WITH_COLONS = re.compile(r"^(?:[0-9a-fA-F]{2}:)+[0-9a-fA-F]{2}$")
 HEX_DIGITS = re.compile(r"^[0-9a-fA-F]+$")
@@ -457,7 +456,9 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
         for email in emails:
             self.g.add((contact_point, CV.email, Literal(self._without_mailto(email))))
         for page in pages:
-            self.g.add((contact_point, CV.contactPage, CleanedURIRef(page)))
+            target = self._iri_or_warn(page, f"the contact page of {agent_ref}")
+            if target is not None:
+                self.g.add((contact_point, CV.contactPage, target))
         for telephone in telephones:
             self.g.add((contact_point, CV.telephone, Literal(telephone)))
         self._add_temporal_entities(contact_point, CV.openingHours, hours)
@@ -536,9 +537,10 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                 if text:
                     self.g.add((node, DCT.description, Literal(text, lang=lang or None)))
             for frequency in frequencies:
-                target = CleanedURIRef(frequency)
-                self.g.add((node, CV.frequency, target))
-                self.g.add((target, RDF.type, DCT.Frequency))
+                target = self._iri_or_warn(frequency, f"the frequency of the opening hours of {subject}")
+                if target is not None:
+                    self.g.add((node, CV.frequency, target))
+                    self.g.add((target, RDF.type, DCT.Frequency))
 
     # --- variables: a CSVW table group, tables and columns -------------------------------
 
@@ -586,7 +588,9 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                 for keyword in self._as_list(table.get("keyword")):
                     self.g.add((table_ref, DCAT.keyword, Literal(keyword)))
                 if table.get("url"):
-                    self.g.add((table_ref, CSVW.url, CleanedURIRef(table["url"])))
+                    target = self._iri_or_warn(table["url"], "the url of a variable table")
+                    if target is not None:
+                        self.g.add((table_ref, CSVW.url, target))
 
                 for column in self._as_list_of_dicts(table.get("columns")):
                     column_ref = BNode()
@@ -599,7 +603,9 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                     if column.get("datatype"):
                         self.g.add((column_ref, CSVW.datatype, Literal(column["datatype"])))
                     if column.get("property_url"):
-                        self.g.add((column_ref, CSVW.propertyUrl, CleanedURIRef(column["property_url"])))
+                        target = self._iri_or_warn(column["property_url"], "the property url of a variable column")
+                        if target is not None:
+                            self.g.add((column_ref, CSVW.propertyUrl, target))
 
     # --- distributions and their data services -------------------------------------------
 
@@ -775,8 +781,17 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
         """The shared writer writes one access URL and download URL and one rights statement; the others are added after it."""
         resource_dict = dict(resource_dict)
         for key, _ in LISTABLE_DISTRIBUTION:
+            values = self._strings(resource_dict.get(key))
+            usable = [value for value in values if IRI_SCHEME.match(value)]
             if self._distribution_field_is_list(key):
-                resource_dict[key] = self._first_value(self._as_list(resource_dict.get(key)))
+                # the others are written, and the ones without a scheme reported, by _add_distribution_lists
+                resource_dict[key] = usable[0] if usable else ""
+            elif values:
+                # the shared writer writes the value as an IRI whatever it is: a text without a scheme would be relative
+                for value in values:
+                    if value not in usable:
+                        log.warning("%s %r is not an IRI (it has no scheme); it is not written", key, value)
+                resource_dict[key] = usable[0] if usable else ""
         if self._distribution_field_is_list("rights"):
             resource_dict["rights"] = None
         if self._checksum_is_an_entity():
@@ -822,9 +837,10 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
         for key, predicate in LISTABLE_DISTRIBUTION:
             if self._distribution_field_is_list(key):
                 for value in self._strings(resource_dict.get(key)):
-                    target = CleanedURIRef(value)
-                    self.g.add((distribution_ref, predicate, target))
-                    self.g.add((target, RDF.type, RDFS.Resource))
+                    target = self._iri_or_warn(value, f"{key} of {distribution_ref}")
+                    if target is not None:
+                        self.g.add((distribution_ref, predicate, target))
+                        self.g.add((target, RDF.type, RDFS.Resource))
         if not self._distribution_field_is_list("rights"):
             return
         for statement in self._as_list_of_dicts(resource_dict.get("rights")):
@@ -907,7 +923,9 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
             if node is None:
                 continue
             for page in self._as_list(service.get("documentation")):
-                self.g.add((node, FOAF.page, CleanedURIRef(page)))
+                target = self._iri_or_warn(page, f"the documentation of the data service {node}")
+                if target is not None:
+                    self.g.add((node, FOAF.page, target))
             self._tidy_the_texts_of_a_service(node)
             for value in list(self.g.objects(node, DCT.accessRights)):
                 if isinstance(value, URIRef):
@@ -1132,9 +1150,10 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                 continue
             for value in self._strings(dataset_dict.get(key)):
                 if key == "url":
-                    target = CleanedURIRef(value)
-                    self.g.add((dataset_ref, predicate, target))
-                    self.g.add((target, RDF.type, FOAF.Document))
+                    target = self._iri_or_warn(value, f"the landing page of {dataset_ref}")
+                    if target is not None:
+                        self.g.add((dataset_ref, predicate, target))
+                        self.g.add((target, RDF.type, FOAF.Document))
                 else:
                     self.g.add((dataset_ref, predicate, URIRefOrLiteral(value)))
 
@@ -1174,7 +1193,9 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                 if isinstance(agent, dict):
                     self._add_agent_to_graph(node, PROV.agent, agent)
                 elif isinstance(agent, str):
-                    self.g.add((node, PROV.agent, CleanedURIRef(agent)))
+                    target = self._iri_or_warn(agent, f"the agent of an attribution of {dataset_ref}")
+                    if target is not None:
+                        self.g.add((node, PROV.agent, target))
             for role in roles:
                 target = URIRefOrLiteral(role)
                 self.g.add((node, DCAT.hadRole, target))
