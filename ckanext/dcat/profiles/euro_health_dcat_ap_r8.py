@@ -297,6 +297,21 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                 # Not a code of the vocabulary and not an IRI either: keep the text as text, not as a relative IRI
                 self.g.remove((subject, predicate, value))
                 self.g.add((subject, predicate, Literal(str(value))))
+                self._warn_about_text_for_an_iri(subject, predicate, value, vocabulary)
+            elif isinstance(value, Literal) and not IRI_SCHEME.match(str(value)):
+                self._warn_about_text_for_an_iri(subject, predicate, value, vocabulary)
+
+    @staticmethod
+    def _warn_about_text_for_an_iri(subject, predicate, value, vocabulary):
+        """R8 wants an IRI of the vocabulary here (sh:nodeKind sh:BlankNodeOrIRI); a text that is not one of its
+        codes cannot become one, so it is published as text and the export will not validate."""
+        log.warning(
+            "%s: %r of %s is neither a code of the %s vocabulary nor an IRI; it is written as text, which R8 does not accept",
+            subject,
+            str(value),
+            predicate,
+            vocabulary,
+        )
 
     def _type_the_objects(self, dataset_ref):
         for predicate, rdf_class, text_predicate, type_iris in TYPED_OBJECTS:

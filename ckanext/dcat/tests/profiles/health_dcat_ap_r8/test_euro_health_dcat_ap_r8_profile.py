@@ -907,6 +907,22 @@ class TestVocabularyIris:
         assert not str(node).startswith(HDEU)
         assert text in {str(o) for _, o in graph.predicate_objects(node)}
 
+    @pytest.mark.parametrize(
+        "key, predicate, text",
+        [("coding_system", HEALTHDCATAP.hasCodingSystem, "LOINC2"), ("health_theme", HEALTHDCATAP.healthTheme, "COVID")],
+    )
+    def test_a_text_that_cannot_become_an_iri_is_reported(self, caplog, key, predicate, text):
+        with caplog.at_level(logging.WARNING):
+            serialize({key: [text]})
+
+        assert any(text in r.getMessage() and "neither a code" in r.getMessage() for r in caplog.records)
+
+    def test_a_code_and_an_iri_are_not_reported(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            serialize({"coding_system": ["SNOMED-CT", "http://www.wikidata.org/entity/P1690"]})
+
+        assert not [r for r in caplog.records if "neither a code" in r.getMessage()]
+
     @pytest.mark.parametrize("vocabulary", sorted(AUTHORITY_CODES))
     def test_every_code_of_a_vocabulary_is_an_iri(self, vocabulary):
         assert AUTHORITY_CODES[vocabulary]
