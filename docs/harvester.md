@@ -55,6 +55,16 @@ publishes the same URI creates a dataset of its own. Note that a dataset made by
 organization, with the same `guid` extra and never imported by a source, cannot be told from a dataset whose history was
 cleared, and is adopted too.
 
+### Dataset series
+
+A dataset that points at a dataset series of the same source (`dcat:inSeries`) is linked to it. The harvester queues
+the series of a harvest before its datasets, but with more than one fetch consumer a dataset can be imported before
+its series. The dataset is then imported without the link, and the harvest object gets one error that says so
+("Warning: imported without the link to the dataset series ..."); the link is set as soon as the series is imported.
+The error stays on the object: it records that the import was in this order, not that the link is missing. This
+does not depend on `drop_invalid_values`. A series is found by the `uri` (or `identifier`) field of its schema, so a
+schema that has neither field cannot link a dataset to a series of the same harvest.
+
 ### Values CKAN rejects
 
 By default a dataset with a value that the dataset schema does not accept (a version longer than the schema allows, a

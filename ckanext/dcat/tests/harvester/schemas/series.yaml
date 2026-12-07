@@ -1,0 +1,27 @@
+scheming_version: 2
+dataset_type: dataset_series
+about: The smallest dataset series schema that a harvest can link to (a top level uri, which the harvester maps on)
+
+dataset_fields:
+
+- field_name: title
+  label: Title
+  preset: title
+  required: true
+
+- field_name: name
+  label: URL
+  preset: dataset_slug
+
+- field_name: notes
+  label: Description
+  required: true
+
+- field_name: uri
+  label: URI
+
+resource_fields:
+
+- field_name: url
+  label: URL
+  preset: resource_url_upload

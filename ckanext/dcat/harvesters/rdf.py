@@ -32,6 +32,11 @@ log = logging.getLogger(__name__)
 DROP_INVALID_VALUES_KEY = 'drop_invalid_values'
 
 
+# Key of a HarvestObjectExtra on a dataset that points at a series that did not exist when it was imported: the
+# link is set when the series is imported (or at once, when it turns out to exist by then).
+PENDING_SERIES_KEY = 'pending_series'
+
+
 def drops_invalid_values(source_config):
     '''Whether the source asked for its datasets to be imported without the values CKAN rejects.'''
     return isinstance(source_config, dict) and source_config.get(DROP_INVALID_VALUES_KEY) is True
@@ -380,6 +385,11 @@ class DCATRDFHarvester(DCATHarvester):
 
         dataset = self.modify_package_dict(dataset, {}, harvest_object)
 
+        # A dataset can only point at a series that exists. The series of a harvest are queued first, but with
+        # several fetch consumers a dataset can be imported before its series: it is then imported without that
+        # link, which is set when the series is imported
+        pending_series = self._leave_out_missing_series(dataset) if not is_series else []
+
         # This source's own package for the guid, if any
         existing = self._find_existing_package(harvest_object.guid, harvest_object.harvest_source_id, is_series)
         existing_dataset = (
@@ -513,6 +523,11 @@ class DCATRDFHarvester(DCATHarvester):
 
                 log.info('Created dataset %s' % dataset['name'])
 
+            if is_series:
+                self._link_waiting_datasets(harvest_object, [dataset['id']], context)
+            elif pending_series:
+                self._wait_for_series(harvest_object, pending_series, context)
+
         except Exception as e:
             self._save_object_error('Error importing dataset %s: %r / %s' % (dataset.get('name', ''), e, traceback.format_exc()), harvest_object, 'Import')
             return False
@@ -521,6 +536,75 @@ class DCATRDFHarvester(DCATHarvester):
             model.Session.commit()
 
         return True
+
+    @staticmethod
+    def _existing_series(ids):
+        '''Of these package ids, the ones of an active dataset series.'''
+        if not ids:
+            return set()
+        rows = (
+            model.Session.query(model.Package.id)
+            .filter(model.Package.id.in_(ids))
+            .filter(model.Package.type == 'dataset_series')
+            .filter(model.Package.state == 'active')
+        )
+        return {row.id for row in rows}
+
+    def _leave_out_missing_series(self, dataset):
+        '''Removes from ``dataset['in_series']`` the series that do not exist. Returns their ids.'''
+        linked = dataset.get('in_series')
+        if not isinstance(linked, list) or not linked:
+            return []
+        existing = self._existing_series([i for i in linked if i])
+        missing = [i for i in linked if i and i not in existing]
+        if missing:
+            kept = [i for i in linked if i in existing]
+            if kept:
+                dataset['in_series'] = kept
+            else:
+                dataset.pop('in_series')
+        return missing
+
+    def _wait_for_series(self, harvest_object, series_ids, context):
+        '''Reports the links that could not be set, and keeps them for the import of the series.'''
+        for series_id in series_ids:
+            model.Session.add(HarvestObjectExtra(object=harvest_object, key=PENDING_SERIES_KEY, value=series_id))
+        self._save_object_error(
+            'Warning: imported without the link to the dataset series %s, which is not imported yet; the link is '
+            'set when it is' % ', '.join(series_ids),
+            harvest_object, 'Import'
+        )
+        # The series may have been imported while this dataset was
+        self._link_waiting_datasets(harvest_object, series_ids, context)
+
+    def _link_waiting_datasets(self, harvest_object, series_ids, context):
+        '''Sets in_series on the datasets of this job that wait for one of these series, once it exists.'''
+        try:
+            for series_id in self._existing_series(series_ids):
+                waiting = (
+                    model.Session.query(HarvestObjectExtra)
+                    .join(HarvestObject, HarvestObjectExtra.harvest_object_id == HarvestObject.id)
+                    .filter(HarvestObjectExtra.key == PENDING_SERIES_KEY)
+                    .filter(HarvestObjectExtra.value == series_id)
+                    .filter(HarvestObject.harvest_job_id == harvest_object.harvest_job_id)
+                    .filter(HarvestObject.package_id.isnot(None))
+                    .all()
+                )
+                for extra in waiting:
+                    package_id = extra.object.package_id
+                    package = p.toolkit.get_action('package_show')({}, {'id': package_id})
+                    linked = list(package.get('in_series') or [])
+                    if series_id not in linked:
+                        p.toolkit.get_action('package_patch')(
+                            {**context, 'schema': None}, {'id': package_id, 'in_series': linked + [series_id]}
+                        )
+                    model.Session.delete(extra)
+                    model.Session.commit()
+                    log.info('Linked dataset %s to the dataset series %s', package_id, series_id)
+        except Exception:
+            # The next harvest of the source sets the link, as the series exists by then
+            model.Session.rollback()
+            log.exception('Could not set the link of the datasets waiting for the dataset series %s', series_ids)
 
     def _find_existing_package(self, guid, source_id, is_series=False):
         '''
