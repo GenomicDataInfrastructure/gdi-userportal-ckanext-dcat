@@ -273,6 +273,7 @@ class RDFProfile(object):
                 text = self._blank_node_text(o)
                 if text:
                     return text
+                self._warn_about_blank_node_without_text(subject, predicate)
             else:
                 return str(o)
         return fallback
@@ -390,9 +391,17 @@ class RDFProfile(object):
                 text = self._blank_node_text(o)
                 if text:
                     values.append(text)
+                else:
+                    self._warn_about_blank_node_without_text(subject, predicate)
             else:
                 values.append(str(o))
         return values
+
+    @staticmethod
+    def _warn_about_blank_node_without_text(subject, predicate):
+        """A blank node with no label, title, notation or description stands for nothing: say so, so that a
+        source that sends such nodes can be found."""
+        log.warning("%s has a blank node for %s without any text (label, title, notation or description); it is left out", subject, predicate)
 
     def _blank_node_text(self, node):
         """

@@ -2,8 +2,10 @@
 A blank node that is read as a plain value used to become its internal id
 ("n1b2c3...b7"). It stands for its text instead, and for nothing if it has none.
 """
+import logging
 from unittest import mock
 
+import pytest
 from rdflib import RDFS, Graph, Literal, URIRef
 
 from ckanext.dcat.profiles import RDFProfile
@@ -18,6 +20,14 @@ PREFIXES = """
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix skos: <http://www.w3.org/2004/02/skos/core#> .
 """
+
+
+@pytest.fixture(autouse=True)
+def _dcat_loggers_enabled():
+    """The CKAN pytest plugin loads test.ini with disable_existing_loggers=True; keep ours on for caplog."""
+    for name, logger in logging.root.manager.loggerDict.items():
+        if name.startswith("ckanext.dcat") and isinstance(logger, logging.Logger):
+            logger.disabled = False
 
 
 def _profile(body):
@@ -104,3 +114,26 @@ def test_a_single_value_read_skips_a_blank_node_without_text_for_the_next_value(
     profile = _profile('dct:type [ a dct:Standard ] , <http://example.org/type> .')
 
     assert profile._object_value(DATASET, URIRef(DCT + "type")) == "http://example.org/type"
+
+
+def test_a_blank_node_without_text_is_reported_in_the_log(caplog):
+    with caplog.at_level(logging.WARNING):
+        _values('dct:relation [ a dct:Standard ; dct:identifier "ISO 1234" ], [ rdfs:label "Labelled" ] .')
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert len([m for m in messages if "without any text" in m]) == 1
+    assert "http://purl.org/dc/terms/relation" in messages[0]
+
+
+def test_a_single_value_read_reports_a_blank_node_without_text(caplog):
+    with caplog.at_level(logging.WARNING):
+        _profile("dct:relation [ a dct:Standard ] .")._object_value(DATASET, URIRef(DCT + "relation"))
+
+    assert any("without any text" in r.getMessage() for r in caplog.records)
+
+
+def test_a_blank_node_with_text_is_not_reported(caplog):
+    with caplog.at_level(logging.WARNING):
+        _values('dct:relation [ rdfs:label "Labelled" ] .')
+
+    assert not [r for r in caplog.records if "without any text" in r.getMessage()]
