@@ -8,7 +8,7 @@ from rdflib.namespace import SKOS, Namespace
 
 from ckanext.dcat.profiles.base import IRI_SCHEME, SPDX, VCARD, CleanedURIRef, URIRefOrLiteral
 from ckanext.dcat.profiles.r8_authority_codes import AUTHORITY_CODES
-from ckanext.dcat.schema_fields import is_multiple_text
+from ckanext.dcat.schema_fields import is_multiple_text, subfield, subfield_is_multiple_text
 from ckanext.dcat.utils import resource_uri
 from ckanext.dcat.profiles.euro_health_dcat_ap import (
     DPV,
@@ -513,12 +513,8 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
 
     def _frequency_is_list(self, hours_key):
         """Whether the loaded schema holds several frequencies in the (special) opening hours of an agent."""
-        agents = self._schema_field("publisher")
-        hours = next((f for f in (agents or {}).get("repeating_subfields", []) if f["field_name"] == hours_key), None)
-        frequency = next(
-            (f for f in (hours or {}).get("repeating_subfields", []) if f["field_name"] == "frequency"), None
-        )
-        return frequency is None or is_multiple_text(frequency)
+        hours = subfield(self._schema_field("publisher"), hours_key)
+        return subfield_is_multiple_text(hours, "frequency", default=True)
 
     def _add_temporal_entities(self, subject, predicate, entities):
         for entity in entities:
@@ -1065,9 +1061,7 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
 
         A schema that lists several URLs for a contact keeps its list.
         """
-        field = self._schema_field("contact")
-        url = next((f for f in (field or {}).get("repeating_subfields", []) if f["field_name"] == "url"), None)
-        return not is_multiple_text(url)
+        return not subfield_is_multiple_text(self._schema_field("contact"), "url", default=False)
 
     def _single_contact_url(self, contact):
         urls = self._strings(contact.get("url"))
@@ -1112,11 +1106,7 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
 
     def _agent_subfield_is_list(self, subfield):
         """Whether the loaded schema holds several values in this subfield of the agents (R8 does)."""
-        field = self._schema_field("publisher")
-        sub = next((f for f in (field or {}).get("repeating_subfields", []) if f["field_name"] == subfield), None)
-        if sub is None:
-            return True
-        return is_multiple_text(sub)
+        return subfield_is_multiple_text(self._schema_field("publisher"), subfield, default=True)
 
     def _strings(self, value):
         return [str(item).strip() for item in self._as_list(value) if str(item).strip()]
@@ -1257,11 +1247,7 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
         return self._subfield_is_list("qualified_relation", subfield)
 
     def _subfield_is_list(self, field_name, subfield):
-        field = self._schema_field(field_name)
-        sub = next((f for f in (field or {}).get("repeating_subfields", []) if f["field_name"] == subfield), None)
-        if sub is None:
-            return True
-        return is_multiple_text(sub)
+        return subfield_is_multiple_text(self._schema_field(field_name), subfield, default=True)
 
     def _relationship_details(self, subject, predicate):
         """A dcat:Relationship has one or more dct:relation and dcat:hadRole in R8.
@@ -1322,11 +1308,6 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
     @staticmethod
     def _subfields(field):
         return {f["field_name"] for f in (field or {}).get("repeating_subfields", [])}
-
-    def _first(self, subject, predicate):
-        """The first object as a string. Unlike _object_value this never swaps an IRI for its label."""
-        value = next(iter(self.g.objects(subject, predicate)), None)
-        return str(value) if value is not None else ""
 
     def _first_sorted(self, subject, predicate):
         """The first of the objects by their text: the same on every run. Never swaps an IRI for its label."""
