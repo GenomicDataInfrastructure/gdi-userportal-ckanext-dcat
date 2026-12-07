@@ -27,6 +27,13 @@ HEX_BINARY = re.compile(r"^(?:[0-9a-fA-F]{2})+$")
 HEX_WITH_COLONS = re.compile(r"^(?:[0-9a-fA-F]{2}:)+[0-9a-fA-F]{2}$")
 HEX_DIGITS = re.compile(r"^[0-9a-fA-F]+$")
 ALGORITHM_PREFIX = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
+# The members of spdx:checksumAlgorithm (SPDX 2.3): the prefix of a checksum value may name one of them
+SPDX_CHECKSUM_ALGORITHMS = frozenset(
+    (
+        "adler32", "blake2b256", "blake2b384", "blake2b512", "blake3", "md2", "md4", "md5", "md6",
+        "sha1", "sha224", "sha256", "sha384", "sha512", "sha3_256", "sha3_384", "sha3_512",
+    )
+)
 
 # Core Vocabularies (the CPSV-AP contact point R8 requires on every health agent)
 CV = Namespace("http://data.europa.eu/m8g/")
@@ -653,6 +660,23 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                 text = rest
         return text.lower() if HEX_BINARY.match(text) else None
 
+    @staticmethod
+    def _checksum_algorithm_of_the_prefix(value):
+        """The SPDX algorithm IRI that the prefix of a value such as ``sha256:AB12`` names, else None.
+
+        Without ``spdx:algorithm`` the prefix is the only trace of the algorithm; the normalisation of the value
+        drops it, so it is kept here. A prefix that is not an SPDX algorithm gives None.
+        """
+        text = "".join(str(value).split())
+        prefix, _, rest = text.partition(":")
+        if not rest or HEX_WITH_COLONS.match(text) or HEX_DIGITS.match(prefix) or not ALGORITHM_PREFIX.match(prefix):
+            return None
+        lowered = prefix.lower()
+        for candidate in (lowered, lowered.replace("-", "_"), lowered.replace("-", "")):
+            if candidate in SPDX_CHECKSUM_ALGORITHMS:
+                return f"{SPDX}checksumAlgorithm_{candidate}"
+        return None
+
     def _parse_checksums(self, dataset_dict, dataset_ref=None):
         """``spdx:Checksum`` (0..1): the algorithm (an SPDX member) and the value, kept in ``checksum``.
 
@@ -679,6 +703,22 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                         resource_dict.get("uri"),
                     )
                 else:
+                    if normalised != value:
+                        log.warning(
+                            "the checksum value %r of %s is written %r: only its notation changed (xsd:hexBinary)",
+                            value,
+                            resource_dict.get("uri"),
+                            normalised,
+                        )
+                        prefix_algorithm = self._checksum_algorithm_of_the_prefix(value)
+                        if prefix_algorithm and not algorithm:
+                            algorithm = prefix_algorithm
+                            log.warning(
+                                "%s has no spdx:algorithm: the prefix of the checksum value %r names %s",
+                                resource_dict.get("uri"),
+                                value,
+                                prefix_algorithm,
+                            )
                     value = normalised
             checksum = {}
             self._put(checksum, "algorithm", algorithm)

@@ -2109,6 +2109,41 @@ class TestChecksumValues:
 
         assert resource["checksum"][0]["checksum_value"] == EuropeanHealthDCATAPR8Profile._normalise_checksum(text)
 
+    def _without_algorithm(self, text):
+        ttl = CHECKSUM_TTL.replace('"ABC123"^^xsd:hexBinary', f'"{text}"')
+        return ttl.replace("spdx:algorithm spdx:checksumAlgorithm_sha256 ; ", "")
+
+    def test_a_changed_notation_is_reported(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            (resource,) = parse(self._without_algorithm("sha256:AB12"), schema=checksum_schema())["resources"]
+
+        assert resource["checksum"][0]["checksum_value"] == "ab12"
+        assert any("only its notation changed" in r.getMessage() and "sha256:AB12" in r.getMessage() for r in caplog.records)
+
+    def test_an_unchanged_value_is_not_reported(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            parse(CHECKSUM_TTL.replace('"ABC123"^^xsd:hexBinary', '"abc123"'), schema=checksum_schema())
+
+        assert not [r for r in caplog.records if "notation" in r.getMessage()]
+
+    @pytest.mark.parametrize("text", ["sha256:AB12", "SHA-256:AB12"])
+    def test_the_prefix_is_the_algorithm_when_the_source_gives_none(self, text):
+        (resource,) = parse(self._without_algorithm(text), schema=checksum_schema())["resources"]
+
+        assert resource["checksum"] == [{"algorithm": str(SHA256), "checksum_value": "ab12"}]
+
+    def test_the_algorithm_of_the_source_wins_over_the_prefix(self):
+        ttl = CHECKSUM_TTL.replace('"ABC123"^^xsd:hexBinary', '"md5:AB12"')
+
+        (resource,) = parse(ttl, schema=checksum_schema())["resources"]
+
+        assert resource["checksum"][0]["algorithm"] == str(SHA256)
+
+    def test_a_prefix_that_is_no_spdx_algorithm_gives_no_algorithm(self):
+        (resource,) = parse(self._without_algorithm("whirlpool:AB12"), schema=checksum_schema())["resources"]
+
+        assert resource["checksum"] == [{"checksum_value": "ab12"}]
+
     def test_an_odd_length_value_is_kept_as_it_is_with_a_warning(self, caplog):
         ttl = CHECKSUM_TTL.replace('"ABC123"^^xsd:hexBinary', '"ABC12"')
         with caplog.at_level(logging.WARNING):
