@@ -344,15 +344,17 @@ class EuropeanHealthDCATAPProfile(EuropeanDCATAP3Profile):
                     self.g.add((annotation_ref, predicate, URIRef(uri)))
 
 
-    def _agents_details(self, subject, predicate):
+    def _agents_details(self, subject, predicate, *args, **kwargs):
         """
         Override of parent method to include healthdcatap:publisherNote and
         healthdcatap:publisherType for agents.
 
         Extends the standard agent details with HealthDCAT-AP specific properties.
+        The extra arguments are those of the parent method, which calls itself (with
+        ``_visited`` and ``_depth``) in newer versions of ckanext-dcat.
         """
         # Get the standard agent details from parent
-        agents = super()._agents_details(subject, predicate)
+        agents = super()._agents_details(subject, predicate, *args, **kwargs)
         
         # Add healthdcatap:publisherNote to each agent
         for agent in agents:
