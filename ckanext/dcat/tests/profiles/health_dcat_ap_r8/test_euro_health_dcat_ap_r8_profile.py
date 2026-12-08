@@ -907,6 +907,22 @@ class TestVocabularyIris:
         assert not str(node).startswith(HDEU)
         assert text in {str(o) for _, o in graph.predicate_objects(node)}
 
+    @pytest.mark.parametrize(
+        "key, predicate, text",
+        [("coding_system", HEALTHDCATAP.hasCodingSystem, "LOINC2"), ("health_theme", HEALTHDCATAP.healthTheme, "COVID")],
+    )
+    def test_a_text_that_cannot_become_an_iri_is_reported(self, caplog, key, predicate, text):
+        with caplog.at_level(logging.WARNING):
+            serialize({key: [text]})
+
+        assert any(text in r.getMessage() and "neither a code" in r.getMessage() for r in caplog.records)
+
+    def test_a_code_and_an_iri_are_not_reported(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            serialize({"coding_system": ["SNOMED-CT", "http://www.wikidata.org/entity/P1690"]})
+
+        assert not [r for r in caplog.records if "neither a code" in r.getMessage()]
+
     @pytest.mark.parametrize("vocabulary", sorted(AUTHORITY_CODES))
     def test_every_code_of_a_vocabulary_is_an_iri(self, vocabulary):
         assert AUTHORITY_CODES[vocabulary]
@@ -1434,6 +1450,28 @@ class TestEveryValuePerLanguageIsKept:
 
         assert provenance == {"en": "First statement\n\nSecond statement", "nl": "Eerste verklaring"}
         assert any("they are joined" in record.getMessage() for record in caplog.records)
+
+    @pytest.mark.parametrize("predicate", [DCT.title, DCT.description])
+    def test_other_properties_keep_the_first_value_by_sort_order_and_report_the_others(self, caplog, predicate):
+        ttl = PREFIXES + f"""
+        <http://example.org/dataset> a dcat:Dataset ; <{predicate}> "B second"@en , "A first"@en .
+        """
+        with caplog.at_level(logging.WARNING):
+            texts = _multilingual(ttl, predicate)
+
+        assert texts == {"en": "A first", "nl": ""}
+        messages = [record.getMessage() for record in caplog.records]
+        assert any("only the first is kept" in m and "'A first'" in m and "'B second'" in m for m in messages)
+        assert not any("they are joined" in m for m in messages)
+
+    def test_a_title_in_two_values_does_not_come_back_as_a_new_joined_value(self):
+        ttl = PREFIXES + '<http://example.org/dataset> a dcat:Dataset ; dct:title "B second"@en , "A first"@en .'
+        schema = {**SCHEMA, "dataset_fields": [*SCHEMA["dataset_fields"], _field("title_translated", validators="fluent_text")]}
+        parsed = parse(ttl, schema=schema)
+
+        again = serialize({"title_translated": parsed["title_translated"]}, schema=schema)
+
+        assert [t for t in values(again, DCT.title) if str(t)] == [Literal("A first", lang="en")]
 
     def test_one_value_per_language_is_unchanged_and_missing_form_languages_are_empty(self):
         ttl = PREFIXES + '<http://example.org/dataset> a dcat:Dataset ; dct:title "Title"@en .'
@@ -2087,6 +2125,41 @@ class TestChecksumValues:
 
         assert resource["checksum"][0]["checksum_value"] == EuropeanHealthDCATAPR8Profile._normalise_checksum(text)
 
+    def _without_algorithm(self, text):
+        ttl = CHECKSUM_TTL.replace('"ABC123"^^xsd:hexBinary', f'"{text}"')
+        return ttl.replace("spdx:algorithm spdx:checksumAlgorithm_sha256 ; ", "")
+
+    def test_a_changed_notation_is_reported(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            (resource,) = parse(self._without_algorithm("sha256:AB12"), schema=checksum_schema())["resources"]
+
+        assert resource["checksum"][0]["checksum_value"] == "ab12"
+        assert any("only its notation changed" in r.getMessage() and "sha256:AB12" in r.getMessage() for r in caplog.records)
+
+    def test_an_unchanged_value_is_not_reported(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            parse(CHECKSUM_TTL.replace('"ABC123"^^xsd:hexBinary', '"abc123"'), schema=checksum_schema())
+
+        assert not [r for r in caplog.records if "notation" in r.getMessage()]
+
+    @pytest.mark.parametrize("text", ["sha256:AB12", "SHA-256:AB12"])
+    def test_the_prefix_is_the_algorithm_when_the_source_gives_none(self, text):
+        (resource,) = parse(self._without_algorithm(text), schema=checksum_schema())["resources"]
+
+        assert resource["checksum"] == [{"algorithm": str(SHA256), "checksum_value": "ab12"}]
+
+    def test_the_algorithm_of_the_source_wins_over_the_prefix(self):
+        ttl = CHECKSUM_TTL.replace('"ABC123"^^xsd:hexBinary', '"md5:AB12"')
+
+        (resource,) = parse(ttl, schema=checksum_schema())["resources"]
+
+        assert resource["checksum"][0]["algorithm"] == str(SHA256)
+
+    def test_a_prefix_that_is_no_spdx_algorithm_gives_no_algorithm(self):
+        (resource,) = parse(self._without_algorithm("whirlpool:AB12"), schema=checksum_schema())["resources"]
+
+        assert resource["checksum"] == [{"checksum_value": "ab12"}]
+
     def test_an_odd_length_value_is_kept_as_it_is_with_a_warning(self, caplog):
         ttl = CHECKSUM_TTL.replace('"ABC123"^^xsd:hexBinary', '"ABC12"')
         with caplog.at_level(logging.WARNING):
@@ -2346,3 +2419,85 @@ class TestRoundTrips:
 
         for key in ("email", "telephone", "opening_hours"):
             assert parsed[key] == agent[key], key
+
+
+class TestAValueWithoutASchemeIsNotWrittenAsAnIri:
+    """Where a property takes an IRI, ``www.example.org`` must not become the relative IRI ``<www.example.org>``."""
+
+    BAD = "www.example.org/page"
+    GOOD = "https://example.org/page"
+
+    def _graph(self, site, value):
+        hours = [{"description_translated": {"en": "Weekdays"}, "frequency": [value]}]
+        sites = {
+            "contact page": lambda: serialize({"hdab": [{"uri": "http://example.org/a", "name": "A", "url": [value]}]}),
+            "opening hours frequency": lambda: serialize(
+                {"hdab": [{"uri": "http://example.org/a", "name": "A", "email": ["a@example.org"], "opening_hours": hours}]}
+            ),
+            "variable table url": lambda: serialize(
+                {"variables": [{"title_translated": {"en": "V"}, "tables": [{"url": value, "columns": []}]}]}
+            ),
+            "variable column property url": lambda: serialize(
+                {"variables": [{"title_translated": {"en": "V"}, "tables": [{"columns": [{"name": "c", "property_url": value}]}]}]}
+            ),
+            "access url": lambda: serialize(
+                {"resources": [{"id": "r1", "uri": str(DIST), "access_url": [value]}]}, schema=TestIrisFromCkanValuesAreCleaned.SCHEMA_WITH_LISTS
+            ),
+            "service documentation": lambda: serialize(
+                {"resources": [{"id": "r1", "uri": str(DIST), "access_services": [{"uri": "http://example.org/s", "documentation": [value]}]}]}
+            ),
+            "landing page": lambda: serialize({"url": [value]}, schema=listed_schema()),
+            "attribution agent": lambda: serialize({"qualified_attribution": [{"agent": [value], "role": ["http://example.org/role"]}]}),
+        }
+        return sites[site]()
+
+    SITES = [
+        "contact page",
+        "opening hours frequency",
+        "variable table url",
+        "variable column property url",
+        "access url",
+        "service documentation",
+        "landing page",
+        "attribution agent",
+    ]
+
+    @staticmethod
+    def _relative_iris(graph):
+        return [o for _, _, o in graph if isinstance(o, URIRef) and ":" not in str(o)]
+
+    @pytest.mark.parametrize("site", SITES)
+    def test_a_value_without_a_scheme_is_not_written_and_is_reported(self, site, caplog):
+        with caplog.at_level(logging.WARNING):
+            graph = self._graph(site, self.BAD)
+
+        assert not self._relative_iris(graph)
+        assert not any(self.BAD in str(o) for _, _, o in graph if isinstance(o, URIRef))
+        assert any(self.BAD in r.getMessage() and "is not an IRI" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.parametrize("site", SITES)
+    def test_a_value_with_a_scheme_is_written_and_not_reported(self, site, caplog):
+        with caplog.at_level(logging.WARNING):
+            graph = self._graph(site, self.GOOD)
+
+        assert URIRef(self.GOOD) in {o for _, _, o in graph}
+        assert not [r for r in caplog.records if "is not an IRI" in r.getMessage()]
+
+    def test_the_contact_url_of_the_shared_writer_follows_the_same_rule(self, caplog):
+        graph = Graph()
+        with caplog.at_level(logging.WARNING):
+            _profile(graph, EuropeanHealthDCATAPProfile)._add_contact_to_graph(
+                DATASET, DCAT.contactPoint, {"name": "C", "url": [self.BAD, self.GOOD]}
+            )
+
+        urls = {o for _, _, o in graph if isinstance(o, URIRef) and "page" in str(o)}
+        assert urls == {URIRef(self.GOOD)}
+        assert any(self.BAD in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.parametrize("key", ["access_url", "download_url"])
+    def test_a_single_valued_url_without_a_scheme_is_not_written_either(self, key, caplog):
+        with caplog.at_level(logging.WARNING):
+            graph = serialize({"resources": [{"id": "r1", "uri": str(DIST), key: self.BAD}]})
+
+        assert not self._relative_iris(graph)
+        assert any(self.BAD in r.getMessage() and "is not an IRI" in r.getMessage() for r in caplog.records)

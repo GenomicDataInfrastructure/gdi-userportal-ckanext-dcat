@@ -1,6 +1,7 @@
 import datetime
 import json
 import logging
+import re
 from urllib.parse import quote
 
 from ckan.lib.helpers import resource_formats
@@ -97,6 +98,10 @@ class URIRefOrLiteral(object):
         except Exception:
             # In case something goes wrong: use Literal
             return Literal(value, lang=lang)
+
+# What makes a text an IRI at all: a scheme. Anything else would be written as a relative IRI (<www.example.org>).
+IRI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+
 
 class CleanedURIRef(object):
     """Performs some basic URL encoding on value before creating an URIRef object.
@@ -278,6 +283,7 @@ class RDFProfile(object):
                 text = self._blank_node_text(o)
                 if text:
                     return text
+                self._warn_about_blank_node_without_text(subject, predicate)
             else:
                 return str(o)
         return fallback
@@ -403,9 +409,17 @@ class RDFProfile(object):
                 text = self._blank_node_text(o)
                 if text:
                     values.append(text)
+                else:
+                    self._warn_about_blank_node_without_text(subject, predicate)
             else:
                 values.append(str(o))
         return values
+
+    @staticmethod
+    def _warn_about_blank_node_without_text(subject, predicate):
+        """A blank node with no label, title, notation or description stands for nothing: say so, so that a
+        source that sends such nodes can be found."""
+        log.warning("%s has a blank node for %s without any text (label, title, notation or description); it is left out", subject, predicate)
 
     def _blank_node_text(self, node):
         """
@@ -1097,7 +1111,25 @@ class RDFProfile(object):
             urls = [urls]
         for url in urls or []:
             if url:
-                self.g.add((contact_details, VCARD.hasURL, CleanedURIRef(url)))
+                target = self._iri_or_warn(url, f"the contact url of {contact_details}")
+                if target is not None:
+                    self.g.add((contact_details, VCARD.hasURL, target))
+
+    @staticmethod
+    def _iri_or_warn(value, what):
+        """
+        The IRI for a value that a CKAN field holds, or None.
+
+        Where a property takes an IRI, a value that has a scheme is written (``CleanedURIRef`` encodes
+        what an IRI cannot hold, a space say) and a value that has none is not: ``www.example.org`` would
+        become the relative IRI ``<www.example.org>``. It is reported with what it was meant for, instead
+        of being written wrongly or dropped without a trace.
+        """
+        text = str(value).strip()
+        if IRI_SCHEME.match(text):
+            return CleanedURIRef(text)
+        log.warning("%s %r is not an IRI (it has no scheme); it is not written", what, str(value))
+        return None
 
     def _add_spatial_value_to_graph(self, spatial_ref, predicate, value):
         """
