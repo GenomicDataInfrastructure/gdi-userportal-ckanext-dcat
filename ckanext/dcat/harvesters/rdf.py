@@ -529,6 +529,9 @@ class DCATRDFHarvester(DCATHarvester):
                 self._wait_for_series(harvest_object, pending_series, context)
 
         except Exception as e:
+            # The dataset was not stored, but this object already points at it (with the foreign key deferred):
+            # undo that first, or saving the error fails the same way and the exception leaves the import
+            model.Session.rollback()
             self._save_object_error('Error importing dataset %s: %r / %s' % (dataset.get('name', ''), e, traceback.format_exc()), harvest_object, 'Import')
             return False
 

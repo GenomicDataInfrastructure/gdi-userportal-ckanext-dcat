@@ -18,6 +18,7 @@ import responses
 from unittest.mock import patch
 
 import ckan.model as model
+import ckan.plugins as p
 import ckanext.harvest.model as harvest_model
 from ckantoolkit.tests import helpers
 
@@ -337,3 +338,24 @@ class TestIdentityAndImport(FunctionalHarvestTest):
         messages = [error.message for error in harvest_object.errors]
         assert any(m.startswith(WARNING_PREFIX) for m in messages)
         assert any("plugin failed" in m for m in messages)
+
+    @responses.activate
+    def test_an_unexpected_error_of_the_import_is_reported_and_leaves_no_reference_to_a_missing_dataset(self):
+        self._serve(FIRST_URL, PLAIN)
+        first = self._source(FIRST_URL, "first-source")
+        get_action = p.toolkit.get_action
+
+        def failing_create(context, data_dict):
+            raise RuntimeError("the dataset could not be created")
+
+        def get_action_failing_on_create(name):
+            return failing_create if name == "package_create" else get_action(name)
+
+        with patch.object(p.toolkit, "get_action", get_action_failing_on_create):
+            self._run_full_job(first["id"])
+
+        assert _datasets().count() == 0
+        (harvest_object,) = _guid_objects(first["id"])
+        assert harvest_object.package_id is None
+        messages = [error.message for error in harvest_object.errors]
+        assert len(messages) == 1 and "the dataset could not be created" in messages[0]
