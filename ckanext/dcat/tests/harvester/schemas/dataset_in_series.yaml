@@ -1,0 +1,31 @@
+scheming_version: 2
+dataset_type: dataset
+about: The smallest dataset schema with the link to a dataset series
+
+dataset_fields:
+
+- field_name: title
+  label: Title
+  preset: title
+  required: true
+
+- field_name: name
+  label: URL
+  preset: dataset_slug
+
+- field_name: notes
+  label: Description
+  required: true
+
+- field_name: uri
+  label: URI
+
+- field_name: in_series
+  label: Dataset Series
+  preset: dataset_series_in_series
+
+resource_fields:
+
+- field_name: url
+  label: URL
+  preset: resource_url_upload

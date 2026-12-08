@@ -6,7 +6,7 @@ from rdflib import DCAT, FOAF, PROV, RDF, RDFS, XSD, BNode, Literal, URIRef
 from rdflib.namespace import DCTERMS as DCT
 from rdflib.namespace import SKOS, Namespace
 
-from ckanext.dcat.profiles.base import SPDX, VCARD, CleanedURIRef, URIRefOrLiteral
+from ckanext.dcat.profiles.base import IRI_SCHEME, SPDX, VCARD, CleanedURIRef, URIRefOrLiteral
 from ckanext.dcat.profiles.r8_authority_codes import AUTHORITY_CODES
 from ckanext.dcat.schema_fields import is_multiple_text
 from ckanext.dcat.utils import resource_uri
@@ -23,11 +23,17 @@ log = logging.getLogger(__name__)
 # IRIs. What is read from the graph is taken as it is. What is written from a CKAN value goes through
 # CleanedURIRef, which encodes the characters that are not allowed in an IRI (a space, say) instead of
 # writing a term that cannot be serialized.
-IRI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 HEX_BINARY = re.compile(r"^(?:[0-9a-fA-F]{2})+$")
 HEX_WITH_COLONS = re.compile(r"^(?:[0-9a-fA-F]{2}:)+[0-9a-fA-F]{2}$")
 HEX_DIGITS = re.compile(r"^[0-9a-fA-F]+$")
 ALGORITHM_PREFIX = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
+# The members of spdx:checksumAlgorithm (SPDX 2.3): the prefix of a checksum value may name one of them
+SPDX_CHECKSUM_ALGORITHMS = frozenset(
+    (
+        "adler32", "blake2b256", "blake2b384", "blake2b512", "blake3", "md2", "md4", "md5", "md6",
+        "sha1", "sha224", "sha256", "sha384", "sha512", "sha3_256", "sha3_384", "sha3_512",
+    )
+)
 
 # Core Vocabularies (the CPSV-AP contact point R8 requires on every health agent)
 CV = Namespace("http://data.europa.eu/m8g/")
@@ -106,6 +112,9 @@ SINGLE_VALUED = (
     (DCT.type, "dcat_type"),
     (DCAT.landingPage, "url"),
 )
+# Statement properties (0..n) whose CKAN field holds one text per language: several statements in one language
+# are joined, none is lost (see _object_value_multilingual). Every other multilingual property keeps one value.
+JOINED_PREDICATES = (DCT.provenance, DCAT.endpointDescription)
 # R8 gives these 0..*: lists when the loaded schema declares them as multiple values, single-valued otherwise.
 LISTABLE = (
     ("url", DCAT.landingPage),
@@ -286,6 +295,21 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                 # Not a code of the vocabulary and not an IRI either: keep the text as text, not as a relative IRI
                 self.g.remove((subject, predicate, value))
                 self.g.add((subject, predicate, Literal(str(value))))
+                self._warn_about_text_for_an_iri(subject, predicate, value, vocabulary)
+            elif isinstance(value, Literal) and not IRI_SCHEME.match(str(value)):
+                self._warn_about_text_for_an_iri(subject, predicate, value, vocabulary)
+
+    @staticmethod
+    def _warn_about_text_for_an_iri(subject, predicate, value, vocabulary):
+        """R8 wants an IRI of the vocabulary here (sh:nodeKind sh:BlankNodeOrIRI); a text that is not one of its
+        codes cannot become one, so it is published as text and the export will not validate."""
+        log.warning(
+            "%s: %r of %s is neither a code of the %s vocabulary nor an IRI; it is written as text, which R8 does not accept",
+            subject,
+            str(value),
+            predicate,
+            vocabulary,
+        )
 
     def _type_the_objects(self, dataset_ref):
         for predicate, rdf_class, text_predicate, type_iris in TYPED_OBJECTS:
@@ -315,14 +339,20 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
 
     # --- agents: the contact data of an agent is one cv:contactPoint ---------------------
 
-    def _agents_details(self, subject, predicate):
+    def _agents_details(self, subject, predicate, *args, **kwargs):
         """
         R8 puts the email and the contact page of an agent on a cv:ContactPoint, and the
         publisher note on dct:description. The flat vcard and foaf terms of HealthDCAT-AP
         are still read, for agents that carry them.
+
+        The extra arguments are those of the parent method, which calls itself (with
+        ``_visited`` and ``_depth``) in newer versions of ckanext-dcat and skips the agents it
+        has visited: the agents are paired with their nodes without those.
         """
-        agents = super()._agents_details(subject, predicate)
-        for agent, agent_ref in zip(agents, self.g.objects(subject, predicate)):
+        agents = super()._agents_details(subject, predicate, *args, **kwargs)
+        visited = kwargs.get("_visited") or ()
+        agent_refs = [ref for ref in self.g.objects(subject, predicate) if ref not in visited]
+        for agent, agent_ref in zip(agents, agent_refs):
             self._read_contact_point(agent, agent_ref)
             self._match_the_contact_subfields_to_the_schema(agent)
             if predicate == DCT.publisher:
@@ -428,7 +458,9 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
         for email in emails:
             self.g.add((contact_point, CV.email, Literal(self._without_mailto(email))))
         for page in pages:
-            self.g.add((contact_point, CV.contactPage, CleanedURIRef(page)))
+            target = self._iri_or_warn(page, f"the contact page of {agent_ref}")
+            if target is not None:
+                self.g.add((contact_point, CV.contactPage, target))
         for telephone in telephones:
             self.g.add((contact_point, CV.telephone, Literal(telephone)))
         self._add_temporal_entities(contact_point, CV.openingHours, hours)
@@ -503,9 +535,10 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                 if text:
                     self.g.add((node, DCT.description, Literal(text, lang=lang or None)))
             for frequency in frequencies:
-                target = CleanedURIRef(frequency)
-                self.g.add((node, CV.frequency, target))
-                self.g.add((target, RDF.type, DCT.Frequency))
+                target = self._iri_or_warn(frequency, f"the frequency of the opening hours of {subject}")
+                if target is not None:
+                    self.g.add((node, CV.frequency, target))
+                    self.g.add((target, RDF.type, DCT.Frequency))
 
     # --- variables: a CSVW table group, tables and columns -------------------------------
 
@@ -553,7 +586,9 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                 for keyword in self._as_list(table.get("keyword")):
                     self.g.add((table_ref, DCAT.keyword, Literal(keyword)))
                 if table.get("url"):
-                    self.g.add((table_ref, CSVW.url, CleanedURIRef(table["url"])))
+                    target = self._iri_or_warn(table["url"], "the url of a variable table")
+                    if target is not None:
+                        self.g.add((table_ref, CSVW.url, target))
 
                 for column in self._as_list_of_dicts(table.get("columns")):
                     column_ref = BNode()
@@ -566,7 +601,9 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                     if column.get("datatype"):
                         self.g.add((column_ref, CSVW.datatype, Literal(column["datatype"])))
                     if column.get("property_url"):
-                        self.g.add((column_ref, CSVW.propertyUrl, CleanedURIRef(column["property_url"])))
+                        target = self._iri_or_warn(column["property_url"], "the property url of a variable column")
+                        if target is not None:
+                            self.g.add((column_ref, CSVW.propertyUrl, target))
 
     # --- distributions and their data services -------------------------------------------
 
@@ -640,6 +677,23 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                 text = rest
         return text.lower() if HEX_BINARY.match(text) else None
 
+    @staticmethod
+    def _checksum_algorithm_of_the_prefix(value):
+        """The SPDX algorithm IRI that the prefix of a value such as ``sha256:AB12`` names, else None.
+
+        Without ``spdx:algorithm`` the prefix is the only trace of the algorithm; the normalisation of the value
+        drops it, so it is kept here. A prefix that is not an SPDX algorithm gives None.
+        """
+        text = "".join(str(value).split())
+        prefix, _, rest = text.partition(":")
+        if not rest or HEX_WITH_COLONS.match(text) or HEX_DIGITS.match(prefix) or not ALGORITHM_PREFIX.match(prefix):
+            return None
+        lowered = prefix.lower()
+        for candidate in (lowered, lowered.replace("-", "_"), lowered.replace("-", "")):
+            if candidate in SPDX_CHECKSUM_ALGORITHMS:
+                return f"{SPDX}checksumAlgorithm_{candidate}"
+        return None
+
     def _parse_checksums(self, dataset_dict, dataset_ref=None):
         """``spdx:Checksum`` (0..1): the algorithm (an SPDX member) and the value, kept in ``checksum``.
 
@@ -666,6 +720,22 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                         resource_dict.get("uri"),
                     )
                 else:
+                    if normalised != value:
+                        log.warning(
+                            "the checksum value %r of %s is written %r: only its notation changed (xsd:hexBinary)",
+                            value,
+                            resource_dict.get("uri"),
+                            normalised,
+                        )
+                        prefix_algorithm = self._checksum_algorithm_of_the_prefix(value)
+                        if prefix_algorithm and not algorithm:
+                            algorithm = prefix_algorithm
+                            log.warning(
+                                "%s has no spdx:algorithm: the prefix of the checksum value %r names %s",
+                                resource_dict.get("uri"),
+                                value,
+                                prefix_algorithm,
+                            )
                     value = normalised
             checksum = {}
             self._put(checksum, "algorithm", algorithm)
@@ -707,8 +777,17 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
         """The shared writer writes one access URL and download URL and one rights statement; the others are added after it."""
         resource_dict = dict(resource_dict)
         for key, _ in LISTABLE_DISTRIBUTION:
+            values = self._strings(resource_dict.get(key))
+            usable = [value for value in values if IRI_SCHEME.match(value)]
             if self._distribution_field_is_list(key):
-                resource_dict[key] = self._first_value(self._as_list(resource_dict.get(key)))
+                # the others are written, and the ones without a scheme reported, by _add_distribution_lists
+                resource_dict[key] = usable[0] if usable else ""
+            elif values:
+                # the shared writer writes the value as an IRI whatever it is: a text without a scheme would be relative
+                for value in values:
+                    if value not in usable:
+                        log.warning("%s %r is not an IRI (it has no scheme); it is not written", key, value)
+                resource_dict[key] = usable[0] if usable else ""
         if self._distribution_field_is_list("rights"):
             resource_dict["rights"] = None
         if self._checksum_is_an_entity():
@@ -754,9 +833,10 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
         for key, predicate in LISTABLE_DISTRIBUTION:
             if self._distribution_field_is_list(key):
                 for value in self._strings(resource_dict.get(key)):
-                    target = CleanedURIRef(value)
-                    self.g.add((distribution_ref, predicate, target))
-                    self.g.add((target, RDF.type, RDFS.Resource))
+                    target = self._iri_or_warn(value, f"{key} of {distribution_ref}")
+                    if target is not None:
+                        self.g.add((distribution_ref, predicate, target))
+                        self.g.add((target, RDF.type, RDFS.Resource))
         if not self._distribution_field_is_list("rights"):
             return
         for statement in self._as_list_of_dicts(resource_dict.get("rights")):
@@ -839,7 +919,9 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
             if node is None:
                 continue
             for page in self._as_list(service.get("documentation")):
-                self.g.add((node, FOAF.page, CleanedURIRef(page)))
+                target = self._iri_or_warn(page, f"the documentation of the data service {node}")
+                if target is not None:
+                    self.g.add((node, FOAF.page, target))
             self._tidy_the_texts_of_a_service(node)
             for value in list(self.g.objects(node, DCT.accessRights)):
                 if isinstance(value, URIRef):
@@ -1065,9 +1147,10 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                 continue
             for value in self._strings(dataset_dict.get(key)):
                 if key == "url":
-                    target = CleanedURIRef(value)
-                    self.g.add((dataset_ref, predicate, target))
-                    self.g.add((target, RDF.type, FOAF.Document))
+                    target = self._iri_or_warn(value, f"the landing page of {dataset_ref}")
+                    if target is not None:
+                        self.g.add((dataset_ref, predicate, target))
+                        self.g.add((target, RDF.type, FOAF.Document))
                 else:
                     self.g.add((dataset_ref, predicate, URIRefOrLiteral(value)))
 
@@ -1107,7 +1190,9 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                 if isinstance(agent, dict):
                     self._add_agent_to_graph(node, PROV.agent, agent)
                 elif isinstance(agent, str):
-                    self.g.add((node, PROV.agent, CleanedURIRef(agent)))
+                    target = self._iri_or_warn(agent, f"the agent of an attribution of {dataset_ref}")
+                    if target is not None:
+                        self.g.add((node, PROV.agent, target))
             for role in roles:
                 target = URIRefOrLiteral(role)
                 self.g.add((node, DCAT.hadRole, target))
@@ -1117,7 +1202,13 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
     # --- text per language: every value is kept --------------------------------------------
 
     def _object_value_multilingual(self, subject, predicate):
-        """Text per language where every value is kept: values in one language are joined, sorted, with a blank line.
+        """As the shared one, but values in the same language are no longer left to the order of the graph.
+
+        ``dct:provenance`` and ``dcat:endpointDescription`` are statements (0..n) and their CKAN field holds one
+        text per language, so their values in one language are joined, sorted, with a blank line: none of them is
+        lost. For every other property (a title, a description) the
+        first value by sort order is kept and the others are reported, as for ``SINGLE_VALUED``: joining would
+        publish a value that nobody wrote.
         """
         found = {}
         for value in self.g.objects(subject, predicate):
@@ -1137,9 +1228,22 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
 
         out = {}
         for lang, texts in found.items():
-            if len(texts) > 1:
-                log.warning("%s has %d values in language %r for %s; they are joined", subject, len(texts), lang, predicate)
-            out[lang] = "\n\n".join(sorted(texts))
+            ordered = sorted(texts)
+            if len(ordered) > 1 and predicate in JOINED_PREDICATES:
+                log.warning("%s has %d values in language %r for %s; they are joined", subject, len(ordered), lang, predicate)
+                out[lang] = "\n\n".join(ordered)
+                continue
+            if len(ordered) > 1:
+                log.warning(
+                    "%s has %d values in language %r for %s but the field holds one; only the first is kept (%r), dropped: %s",
+                    subject,
+                    len(ordered),
+                    lang,
+                    predicate,
+                    ordered[0],
+                    ", ".join(repr(text) for text in ordered[1:]),
+                )
+            out[lang] = ordered[0]
         for lang in self._form_languages or []:
             out.setdefault(lang, "")
         return out

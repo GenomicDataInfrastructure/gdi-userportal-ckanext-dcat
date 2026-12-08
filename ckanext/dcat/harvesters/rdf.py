@@ -27,6 +27,21 @@ from ckanext.dcat.interfaces import IDCATRDFHarvester
 log = logging.getLogger(__name__)
 
 
+# Source config key: import a dataset without the values CKAN rejects (see ckanext.dcat.harvesters.invalid_values).
+# Off by default: a dataset with a value that does not validate is rejected and its last good version stays.
+DROP_INVALID_VALUES_KEY = 'drop_invalid_values'
+
+
+# Key of a HarvestObjectExtra on a dataset that points at a series that did not exist when it was imported: the
+# link is set when the series is imported (or at once, when it turns out to exist by then).
+PENDING_SERIES_KEY = 'pending_series'
+
+
+def drops_invalid_values(source_config):
+    '''Whether the source asked for its datasets to be imported without the values CKAN rejects.'''
+    return isinstance(source_config, dict) and source_config.get(DROP_INVALID_VALUES_KEY) is True
+
+
 class DCATRDFHarvester(DCATHarvester):
 
     def info(self):
@@ -149,6 +164,9 @@ class DCATRDFHarvester(DCATHarvester):
             if rdf_format not in supported_formats:
                 raise ValueError('rdf_format should be one of: ' + ", ".join(supported_formats))
 
+        if DROP_INVALID_VALUES_KEY in source_config_obj and not isinstance(source_config_obj[DROP_INVALID_VALUES_KEY], bool):
+            raise ValueError('%s must be true or false' % DROP_INVALID_VALUES_KEY)
+
         # 'metadata_profile' (a metadata profile) or 'profile' (a raw RDF profile chain), not both
         try:
             resolve_source_profile(source_config_obj, p.toolkit.config, installed_rdf_profiles())
@@ -245,8 +263,9 @@ class DCATRDFHarvester(DCATHarvester):
                 return []
 
             try:
-                # Values CKAN rejects are kept by the parser, so import_stage can leave them out and report them
-                parser = RDFParser(profiles=rdf_profiles or None, keep_invalid_values=True)
+                # A source that drops the values CKAN rejects has them kept by the parser, so that import_stage can
+                # leave them out and report them; without it a value that is not an integer is left out unreported
+                parser = RDFParser(profiles=rdf_profiles or None, keep_invalid_values=drops_invalid_values(source_config))
             except RDFProfileException as e:
                 # Raised here it would crash the consumer: report it on the job and harvest nothing
                 self._save_gather_error('Harvest source %s: %s' % (harvest_job.source.id, e), harvest_job)
@@ -366,11 +385,32 @@ class DCATRDFHarvester(DCATHarvester):
 
         dataset = self.modify_package_dict(dataset, {}, harvest_object)
 
+        # A dataset can only point at a series that exists. The series of a harvest are queued first, but with
+        # several fetch consumers a dataset can be imported before its series: it is then imported without that
+        # link, which is set when the series is imported
+        pending_series = self._leave_out_missing_series(dataset) if not is_series else []
+
         # This source's own package for the guid, if any
         existing = self._find_existing_package(harvest_object.guid, harvest_object.harvest_source_id, is_series)
         existing_dataset = (
             p.toolkit.get_action('package_show')({}, {'id': existing.id}) if existing else None
         )
+
+        source_config = {}
+        try:
+            source_config = json.loads(harvest_object.source.config or '{}')
+        except ValueError:
+            pass
+        drop_invalid_values = drops_invalid_values(source_config)
+
+        def store_dataset(action_name, before_retry):
+            # Only a source that asked for it has the values CKAN rejects left out (and reported); otherwise a
+            # ValidationError is reported as an error of the object and the dataset is not stored or updated
+            action = p.toolkit.get_action(action_name)
+            if not drop_invalid_values:
+                action(context, dataset)
+                return None
+            return call_dropping_invalid_values(action, context, dataset, before_retry=before_retry)[1]
 
         def report_dropped_values(warning):
             # Saved as soon as the dataset is stored, so it is kept when a later step of the import fails
@@ -425,10 +465,7 @@ class DCATRDFHarvester(DCATHarvester):
                     if dataset:
                         save_reference()
 
-                        _, warning = call_dropping_invalid_values(
-                            p.toolkit.get_action('package_update'), context, dataset, before_retry=redo_bookkeeping
-                        )
-                        report_dropped_values(warning)
+                        report_dropped_values(store_dataset('package_update', redo_bookkeeping))
                     else:
                         log.info('Ignoring dataset %s' % existing_dataset['name'])
                         return 'unchanged'
@@ -467,13 +504,9 @@ class DCATRDFHarvester(DCATHarvester):
                     if dataset:
                         save_reference(defer_constraints=True)
 
-                        _, warning = call_dropping_invalid_values(
-                            p.toolkit.get_action('package_create'),
-                            context,
-                            dataset,
-                            before_retry=lambda: redo_bookkeeping(defer_constraints=True)
+                        report_dropped_values(
+                            store_dataset('package_create', lambda: redo_bookkeeping(defer_constraints=True))
                         )
-                        report_dropped_values(warning)
                     else:
                         log.info('Ignoring dataset %s' % name)
                         return 'unchanged'
@@ -490,7 +523,15 @@ class DCATRDFHarvester(DCATHarvester):
 
                 log.info('Created dataset %s' % dataset['name'])
 
+            if is_series:
+                self._link_waiting_datasets(harvest_object, [dataset['id']], context)
+            elif pending_series:
+                self._wait_for_series(harvest_object, pending_series, context)
+
         except Exception as e:
+            # The dataset was not stored, but this object already points at it (with the foreign key deferred):
+            # undo that first, or saving the error fails the same way and the exception leaves the import
+            model.Session.rollback()
             self._save_object_error('Error importing dataset %s: %r / %s' % (dataset.get('name', ''), e, traceback.format_exc()), harvest_object, 'Import')
             return False
 
@@ -498,6 +539,75 @@ class DCATRDFHarvester(DCATHarvester):
             model.Session.commit()
 
         return True
+
+    @staticmethod
+    def _existing_series(ids):
+        '''Of these package ids, the ones of an active dataset series.'''
+        if not ids:
+            return set()
+        rows = (
+            model.Session.query(model.Package.id)
+            .filter(model.Package.id.in_(ids))
+            .filter(model.Package.type == 'dataset_series')
+            .filter(model.Package.state == 'active')
+        )
+        return {row.id for row in rows}
+
+    def _leave_out_missing_series(self, dataset):
+        '''Removes from ``dataset['in_series']`` the series that do not exist. Returns their ids.'''
+        linked = dataset.get('in_series')
+        if not isinstance(linked, list) or not linked:
+            return []
+        existing = self._existing_series([i for i in linked if i])
+        missing = [i for i in linked if i and i not in existing]
+        if missing:
+            kept = [i for i in linked if i in existing]
+            if kept:
+                dataset['in_series'] = kept
+            else:
+                dataset.pop('in_series')
+        return missing
+
+    def _wait_for_series(self, harvest_object, series_ids, context):
+        '''Reports the links that could not be set, and keeps them for the import of the series.'''
+        for series_id in series_ids:
+            model.Session.add(HarvestObjectExtra(object=harvest_object, key=PENDING_SERIES_KEY, value=series_id))
+        self._save_object_error(
+            'Warning: imported without the link to the dataset series %s, which is not imported yet; the link is '
+            'set when it is' % ', '.join(series_ids),
+            harvest_object, 'Import'
+        )
+        # The series may have been imported while this dataset was
+        self._link_waiting_datasets(harvest_object, series_ids, context)
+
+    def _link_waiting_datasets(self, harvest_object, series_ids, context):
+        '''Sets in_series on the datasets of this job that wait for one of these series, once it exists.'''
+        try:
+            for series_id in self._existing_series(series_ids):
+                waiting = (
+                    model.Session.query(HarvestObjectExtra)
+                    .join(HarvestObject, HarvestObjectExtra.harvest_object_id == HarvestObject.id)
+                    .filter(HarvestObjectExtra.key == PENDING_SERIES_KEY)
+                    .filter(HarvestObjectExtra.value == series_id)
+                    .filter(HarvestObject.harvest_job_id == harvest_object.harvest_job_id)
+                    .filter(HarvestObject.package_id.isnot(None))
+                    .all()
+                )
+                for extra in waiting:
+                    package_id = extra.object.package_id
+                    package = p.toolkit.get_action('package_show')({}, {'id': package_id})
+                    linked = list(package.get('in_series') or [])
+                    if series_id not in linked:
+                        p.toolkit.get_action('package_patch')(
+                            {**context, 'schema': None}, {'id': package_id, 'in_series': linked + [series_id]}
+                        )
+                    model.Session.delete(extra)
+                    model.Session.commit()
+                    log.info('Linked dataset %s to the dataset series %s', package_id, series_id)
+        except Exception:
+            # The next harvest of the source sets the link, as the series exists by then
+            model.Session.rollback()
+            log.exception('Could not set the link of the datasets waiting for the dataset series %s', series_ids)
 
     def _find_existing_package(self, guid, source_id, is_series=False):
         '''
@@ -522,32 +632,39 @@ class DCATRDFHarvester(DCATHarvester):
         if existing:
             return existing
 
-        # A dataset that has the guid and that was imported only by harvest sources that were deleted
-        # (a source deleted and created again, which has none of its own harvest objects yet): adopt it
-        # instead of creating a duplicate. ckanext-harvest keeps the harvest objects of a deleted source and
-        # only flags the source as inactive, so those are the datasets to look at.
-        # Never taken over: a dataset that an active source imported, and a dataset that no harvest source
-        # imported, such as one made by hand or through the API.
+        # No object of this source points at a dataset for the guid. That is the case of a source that was deleted
+        # and created again, and of a source whose harvest history was cleared (ckan harvester source clear-history
+        # without -k deletes every harvest object of the source and keeps its datasets): the dataset has the guid
+        # extra and no active source imported it. Adopt it instead of creating a duplicate.
+        # The only things left on such a dataset are the guid and its organization, so the organization has to
+        # be the one of the source: a source of another organization that publishes the same URI is not the
+        # successor of the old one and creates a dataset of its own.
+        # Never taken over: a dataset that an active source imported, and a dataset of another organization.
+        # A dataset that nobody imported and that has the guid in the organization of the source (made by hand,
+        # or through the API) is indistinguishable from the first case and is adopted.
         # The guid extra is looked up as the harvesters do on every CKAN version (the package_extra table
         # before CKAN 2.12, the extras column of the package after it).
         with_the_guid = [row.id for row in self._read_datasets_from_db(str(guid))]
         if not with_the_guid:
             return None
 
-        def imported_by(sources_filter):
-            return model.Session.query(HarvestObject.package_id).\
-                join(HarvestSource, HarvestSource.id == HarvestObject.harvest_source_id).\
-                filter(HarvestObject.package_id.isnot(None)).\
-                filter(sources_filter)
+        source = model.Package.get(source_id)
+        organization = source.owner_org if source else None
 
         # The flag is nullable and defaults to True: only an explicit False is a deleted source
-        of_deleted_sources = imported_by(HarvestSource.active.is_(False))
-        of_active_sources = imported_by(HarvestSource.active.isnot(False))
+        of_active_sources = model.Session.query(HarvestObject.package_id).\
+            join(HarvestSource, HarvestSource.id == HarvestObject.harvest_source_id).\
+            filter(HarvestObject.package_id.isnot(None)).\
+            filter(HarvestSource.active.isnot(False))
         orphans = model.Session.query(model.Package).\
             filter(model.Package.id.in_(with_the_guid)).\
             filter(model.Package.state == 'active').\
-            filter(model.Package.id.in_(of_deleted_sources)).\
             filter(~model.Package.id.in_(of_active_sources))
+
+        if organization:
+            orphans = orphans.filter(model.Package.owner_org == organization)
+        else:
+            orphans = orphans.filter(sa.or_(model.Package.owner_org.is_(None), model.Package.owner_org == ''))
 
         if is_series:
             orphans = orphans.filter(model.Package.type == 'dataset_series')
