@@ -173,10 +173,10 @@ def _extra(dataset, key):
 @pytest.mark.parametrize(
     "source_config, profile",
     [
-        (None, "gdi_current"),
-        ({"rdf_format": "text/turtle"}, "gdi_current"),
-        ({"metadata_profile": "healthdcat_r8"}, "healthdcat_r8"),
-        ({"metadata_profile": "gdi_current"}, "gdi_current"),
+        (None, "profile_a"),
+        ({"rdf_format": "text/turtle"}, "profile_a"),
+        ({"metadata_profile": "profile_b"}, "profile_b"),
+        ({"metadata_profile": "profile_a"}, "profile_a"),
         ({"profile": "euro_dcat_ap_3"}, None),
     ],
 )
@@ -185,18 +185,18 @@ def test_the_profile_a_source_is_harvested_with_is_the_one_datasets_are_recorded
 
 
 def test_a_collected_dataset_records_the_metadata_profile_it_was_harvested_with(harvester):
-    stored = _collected(harvester, [{"title": "A", "name": "a", "uri": "http://a"}], metadata_profile="healthdcat_r8")
+    stored = _collected(harvester, [{"title": "A", "name": "a", "uri": "http://a"}], metadata_profile="profile_b")
 
-    assert _extra(stored[0], "metadata_profile") == ["healthdcat_r8"]
+    assert _extra(stored[0], "metadata_profile") == ["profile_b"]
     assert _extra(stored[0], "guid") == ["http://a"]
 
 
 def test_a_profile_the_parser_already_put_on_a_dataset_is_replaced_not_doubled(harvester):
     item = {"title": "A", "name": "a", "uri": "http://a", "extras": [{"key": "metadata_profile", "value": "old"}]}
 
-    stored = _collected(harvester, [item], metadata_profile="healthdcat_r8")
+    stored = _collected(harvester, [item], metadata_profile="profile_b")
 
-    assert _extra(stored[0], "metadata_profile") == ["healthdcat_r8"]
+    assert _extra(stored[0], "metadata_profile") == ["profile_b"]
 
 
 def test_nothing_is_recorded_when_there_is_no_profile_to_name(harvester):
@@ -221,6 +221,6 @@ def test_a_harvest_records_the_profile_of_its_source_on_every_dataset_and_series
         parser.return_value.dataset_series.return_value = [{"title": "S", "name": "s", "uri": "http://s/1"}]
         parser.return_value.datasets.return_value = [{"title": "D", "name": "d", "uri": "http://d/1"}]
         parser.return_value.next_page.return_value = None
-        harvester.gather_stage(_job({"metadata_profile": "healthdcat_r8"}))
+        harvester.gather_stage(_job({"metadata_profile": "profile_b"}))
 
-    assert [_extra(dataset, "metadata_profile") for dataset in stored] == [["healthdcat_r8"], ["healthdcat_r8"]]
+    assert [_extra(dataset, "metadata_profile") for dataset in stored] == [["profile_b"], ["profile_b"]]
