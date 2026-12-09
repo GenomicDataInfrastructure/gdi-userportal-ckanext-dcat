@@ -16,6 +16,7 @@ from ckanext.harvest.logic.schema import unicode_safe
 from ckanext.dcat.harvesters.base import DCATHarvester
 from ckanext.dcat.harvesters.invalid_values import call_dropping_invalid_values
 from ckanext.dcat.metadata_profiles import (
+    METADATA_PROFILE_EXTRA,
     MetadataProfileError,
     installed_rdf_profiles,
     resolve_source_profile,
@@ -203,6 +204,14 @@ class DCATRDFHarvester(DCATHarvester):
                  harvest_job.source.id, resolved.name or '-', ' '.join(resolved.rdf_profiles))
         return resolved.rdf_profiles
 
+    def _source_profile_name(self, source_config):
+        '''
+        The metadata profile the datasets of the source are recorded with: its 'metadata_profile', else the
+        deployment's main profile. None for a source with a raw 'profile' chain, or a deployment without
+        metadata profiles: there is no profile to name.
+        '''
+        return resolve_source_profile(source_config, p.toolkit.config).name
+
     def gather_stage(self, harvest_job):
 
         log.debug('In DCATRDFHarvester gather_stage')
@@ -211,6 +220,7 @@ class DCATRDFHarvester(DCATHarvester):
             source_config = self._source_config(harvest_job)
             rdf_format = source_config.get("rdf_format")
             rdf_profiles = self._source_rdf_profiles(harvest_job, source_config)
+            profile_name = self._source_profile_name(source_config)
         except MetadataProfileError as e:
             # A raise here would crash the consumer, so report it on the job and harvest nothing
             self._save_gather_error(
@@ -296,7 +306,8 @@ class DCATRDFHarvester(DCATHarvester):
                     harvest_job,
                     guids_in_source,
                     is_series=True,
-                    series_mapping=series_mapping
+                    series_mapping=series_mapping,
+                    metadata_profile=profile_name
                 )
 
                 object_ids += self._parse_and_collect(
@@ -304,7 +315,8 @@ class DCATRDFHarvester(DCATHarvester):
                     source_dataset,
                     harvest_job,
                     guids_in_source,
-                    is_series=False
+                    is_series=False,
+                    metadata_profile=profile_name
                 )
             except Exception as e:
                 self._save_gather_error('Error when processsing dataset: %r / %s' % (e, traceback.format_exc()),
@@ -680,9 +692,12 @@ class DCATRDFHarvester(DCATHarvester):
         harvest_job,
         guids_in_source,
         is_series=False,
-        series_mapping=None
+        series_mapping=None,
+        metadata_profile=None
     ):
         # series_mapping, when given, is filled with the RDF URI -> id and name of each item
+        # metadata_profile, when given, is recorded on each item as the extra 'metadata_profile': the profile the
+        # item was harvested with, so a consumer can tell which model it follows without asking the source
         object_ids = []
         label = "dataset series" if is_series else "dataset"
 
@@ -706,6 +721,9 @@ class DCATRDFHarvester(DCATHarvester):
                 continue
 
             item.setdefault("extras", []).append({"key": "guid", "value": guid})
+            if metadata_profile:
+                item["extras"] = [e for e in item["extras"] if e.get("key") != METADATA_PROFILE_EXTRA]
+                item["extras"].append({"key": METADATA_PROFILE_EXTRA, "value": metadata_profile})
             guids_in_source.append(guid)
 
             # Store the RDF URI -> id/name mapping before the object is saved, so a new series already

@@ -149,3 +149,78 @@ def test_a_source_config_that_is_not_a_json_object_is_reported_and_harvests_noth
     assert harvester.gather_stage(job) == []
 
     assert "source-id" in _gathered_error(harvester) and "config" in _gathered_error(harvester)
+
+
+def _collected(harvester, items, **kwargs):
+    """The datasets ``_parse_and_collect`` stores on harvest objects, as dicts, for items already parsed."""
+    harvester._names_taken = []
+    source_dataset = MagicMock(owner_org=None, url="http://source")
+    stored = []
+
+    def new_object(**fields):
+        stored.append(json.loads(fields["content"]))
+        return MagicMock(id=f"object-{len(stored)}")
+
+    with patch("ckanext.dcat.harvesters.rdf.HarvestObject", side_effect=new_object):
+        harvester._parse_and_collect(items, source_dataset, _job(None), [], **kwargs)
+    return stored
+
+
+def _extra(dataset, key):
+    return [extra["value"] for extra in dataset.get("extras", []) if extra["key"] == key]
+
+
+@pytest.mark.parametrize(
+    "source_config, profile",
+    [
+        (None, "gdi_current"),
+        ({"rdf_format": "text/turtle"}, "gdi_current"),
+        ({"metadata_profile": "healthdcat_r8"}, "healthdcat_r8"),
+        ({"metadata_profile": "gdi_current"}, "gdi_current"),
+        ({"profile": "euro_dcat_ap_3"}, None),
+    ],
+)
+def test_the_profile_a_source_is_harvested_with_is_the_one_datasets_are_recorded_with(harvester, source_config, profile):
+    assert harvester._source_profile_name(source_config or {}) == profile
+
+
+def test_a_collected_dataset_records_the_metadata_profile_it_was_harvested_with(harvester):
+    stored = _collected(harvester, [{"title": "A", "name": "a", "uri": "http://a"}], metadata_profile="healthdcat_r8")
+
+    assert _extra(stored[0], "metadata_profile") == ["healthdcat_r8"]
+    assert _extra(stored[0], "guid") == ["http://a"]
+
+
+def test_a_profile_the_parser_already_put_on_a_dataset_is_replaced_not_doubled(harvester):
+    item = {"title": "A", "name": "a", "uri": "http://a", "extras": [{"key": "metadata_profile", "value": "old"}]}
+
+    stored = _collected(harvester, [item], metadata_profile="healthdcat_r8")
+
+    assert _extra(stored[0], "metadata_profile") == ["healthdcat_r8"]
+
+
+def test_nothing_is_recorded_when_there_is_no_profile_to_name(harvester):
+    stored = _collected(harvester, [{"title": "A", "name": "a", "uri": "http://a"}], metadata_profile=None)
+
+    assert _extra(stored[0], "metadata_profile") == []
+
+
+def test_a_harvest_records_the_profile_of_its_source_on_every_dataset_and_series(harvester):
+    harvester._get_content_and_type = MagicMock(return_value=("<a> <b> <c> .", "text/turtle"))
+    harvester._mark_datasets_for_deletion = MagicMock(return_value=[])
+    harvester._find_existing_package = MagicMock(return_value=None)
+    stored = []
+
+    def new_object(**fields):
+        stored.append(json.loads(fields["content"]))
+        return MagicMock(id=f"object-{len(stored)}")
+
+    with patch("ckanext.dcat.harvesters.rdf.RDFParser") as parser, patch(
+        "ckanext.dcat.harvesters.rdf.HarvestObject", side_effect=new_object
+    ), patch("ckanext.dcat.harvesters.rdf.model.Package.get", return_value=MagicMock(owner_org=None, url="http://s")):
+        parser.return_value.dataset_series.return_value = [{"title": "S", "name": "s", "uri": "http://s/1"}]
+        parser.return_value.datasets.return_value = [{"title": "D", "name": "d", "uri": "http://d/1"}]
+        parser.return_value.next_page.return_value = None
+        harvester.gather_stage(_job({"metadata_profile": "healthdcat_r8"}))
+
+    assert [_extra(dataset, "metadata_profile") for dataset in stored] == [["healthdcat_r8"], ["healthdcat_r8"]]
