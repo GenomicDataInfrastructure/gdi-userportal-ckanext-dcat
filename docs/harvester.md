@@ -65,6 +65,15 @@ The error stays on the object: it records that the import was in this order, not
 does not depend on `drop_invalid_values`. A series is found by the `uri` (or `identifier`) field of its schema, so a
 schema that has neither field cannot link a dataset to a series of the same harvest.
 
+### The profile of a dataset
+
+Each dataset and dataset series the harvester gathers gets the extra `metadata_profile`: the metadata profile its
+source was parsed with (the `metadata_profile` key of the source, else the deployment's main profile). A source with a
+raw `profile` chain, or a deployment that configures no metadata profiles, names no profile, so nothing is recorded.
+The value follows the source at every harvest, so a source that is given another profile re-records its datasets with
+it as they are harvested again. A consumer that has to know which model a dataset follows, without asking its source,
+reads this extra; datasets harvested before it existed do not carry it.
+
 ### Values CKAN rejects
 
 By default a dataset with a value that the dataset schema does not accept (a version longer than the schema allows, a

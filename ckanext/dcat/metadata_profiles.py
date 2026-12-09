@@ -29,6 +29,9 @@ RDF_PROFILES_ENTRY_POINT_GROUP = "ckan.rdf.profiles"
 SOURCE_METADATA_PROFILE_KEY = "metadata_profile"
 SOURCE_RDF_PROFILE_KEY = "profile"
 
+# The extra every harvested dataset carries: the metadata profile it was harvested with (see the RDF harvester).
+METADATA_PROFILE_EXTRA = "metadata_profile"
+
 ORIGIN_METADATA_PROFILE = SOURCE_METADATA_PROFILE_KEY
 ORIGIN_RDF_PROFILE = SOURCE_RDF_PROFILE_KEY
 ORIGIN_DEFAULT = "default"
