@@ -2251,6 +2251,43 @@ class TestWhatTheSchemaHasNoSubfieldFor:
         assert any("telephone" in m and "no such subfield" in m for m in messages)
         assert any("opening_hours" in m for m in messages)
 
+    @staticmethod
+    def _schema_with_a_narrow_creator():
+        creator = _field("creator", repeating_subfields=[_field(n) for n in ("uri", "name", "name_translated", "type")])
+        return {**SCHEMA, "dataset_fields": [*SCHEMA["dataset_fields"], creator]}
+
+    def test_every_agent_subfield_the_schema_lacks_gives_a_warning_that_names_the_dataset(self, caplog):
+        # the creator of the R8 pack is a name and a type: a source that sends more would lose it without a trace
+        ttl = AGENT_PREFIXES + """
+<http://example.org/dataset> a dcat:Dataset ; dct:creator <http://example.org/creator> .
+<http://example.org/creator> a foaf:Agent ;
+    foaf:name "Creator" ;
+    foaf:mbox <mailto:creator@example.org> ;
+    foaf:homepage <http://example.org/home> ;
+    dct:identifier "https://ror.org/abc" ;
+    dct:spatial <http://publications.europa.eu/resource/authority/country/NLD> .
+"""
+        with caplog.at_level(logging.WARNING):
+            (creator,) = parse(ttl, schema=self._schema_with_a_narrow_creator())["creator"]
+
+        assert set(creator) <= {"uri", "name", "name_translated", "type"}
+        messages = [r.getMessage() for r in caplog.records]
+        for subfield in ("email", "url", "identifier", "country"):
+            assert any(
+                subfield in m and "no such subfield" in m and str(DATASET) in m and "creator" in m for m in messages
+            ), subfield
+
+    def test_an_agent_with_only_what_the_schema_has_gives_no_warning(self, caplog):
+        ttl = AGENT_PREFIXES + """
+<http://example.org/dataset> a dcat:Dataset ; dct:creator <http://example.org/creator> .
+<http://example.org/creator> a foaf:Agent ; foaf:name "Creator" .
+"""
+        with caplog.at_level(logging.WARNING):
+            (creator,) = parse(ttl, schema=self._schema_with_a_narrow_creator())["creator"]
+
+        assert creator["name"] == "Creator"
+        assert not any("no such subfield" in r.getMessage() for r in caplog.records)
+
     def test_dropped_documentation_of_a_data_service_gives_a_warning(self, caplog):
         resource_fields = [_field("access_services", repeating_subfields=[_field("title")])]
         schema = {**SCHEMA, "resource_fields": resource_fields}

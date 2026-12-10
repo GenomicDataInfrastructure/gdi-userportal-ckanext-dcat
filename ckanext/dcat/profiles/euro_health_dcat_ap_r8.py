@@ -61,6 +61,9 @@ R8_AGENTS = (
 # loaded schema does not define is dropped, so the parsed dataset validates against it.
 CONTACT_POINT_SUBFIELDS = ("telephone", "opening_hours", "special_opening_hours")
 AGENT_FIELDS = ("publisher", "hdab", "custodian", "hdab_coordinator")
+# Every agent field is checked against the loaded schema, the creator too (it is a field of its own, with the
+# narrow agent of the R8 pack: no e-mail, contact page, identifier or country)
+CHECKED_AGENT_FIELDS = ("creator", *AGENT_FIELDS)
 
 # Predicates of the HealthDCAT-AP profile that R8 replaces on an agent
 LEGACY_AGENT_PREDICATES = (
@@ -199,7 +202,7 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
         self._parse_access_service_details(dataset_dict)
         self._parse_has_policy(dataset_dict, dataset_ref)
         self._make_contact_urls_single(dataset_dict)
-        self._drop_what_the_schema_has_no_subfield_for(dataset_dict)
+        self._drop_what_the_schema_has_no_subfield_for(dataset_dict, dataset_ref)
         self._drop_what_is_not_an_r8_distribution_property(dataset_dict)
 
         return dataset_dict
@@ -977,27 +980,48 @@ class EuropeanHealthDCATAPR8Profile(EuropeanHealthDCATAPProfile):
                 if not self._relationship_subfield_is_list(field):
                     self._warn_about_dropped_values(relation_ref, predicate, f"qualified_relation.{field}")
 
-    def _drop_what_the_schema_has_no_subfield_for(self, dataset_dict):
-        """Drops the subfields that the loaded schema does not define, so the parsed dataset validates against it."""
+    def _drop_what_the_schema_has_no_subfield_for(self, dataset_dict, dataset_ref=None):
+        """Drops the subfields that the loaded schema does not define, so the parsed dataset validates against it.
+
+        What an agent holds that the schema has no subfield for is reported with the dataset and the agent,
+        whatever the subfield: a narrow agent (a name and a type) would otherwise lose the e-mail, contact page,
+        identifier or country that a source sends without a trace.
+        """
         if not self._dataset_schema:
             return
 
-        for key in AGENT_FIELDS:
-            known = self._subfields(self._schema_field(key))
-            for agent in self._as_list_of_dicts(dataset_dict.get(key)):
-                for subfield in CONTACT_POINT_SUBFIELDS:
-                    if subfield not in known and agent.pop(subfield, None):
-                        log.warning(
-                            "agent %s has %s but the schema has no such subfield; it is not imported",
-                            agent.get("uri") or agent.get("name") or "(unnamed)",
-                            subfield,
-                        )
+        self._drop_from_the_agents(dataset_dict, dataset_ref)
 
         known = self._subfields(self._schema_resource_field("access_services"))
         for resource_dict in dataset_dict.get("resources", []):
             self._drop_from_the_access_services(resource_dict, known)
 
         self._drop_from_the_activities(dataset_dict)
+
+    @classmethod
+    def _holds_a_value(cls, value):
+        """A text, or a list or a language map with at least one text: the parser gives ``{"en": ""}`` for nothing."""
+        if isinstance(value, dict):
+            return any(cls._holds_a_value(item) for item in value.values())
+        if isinstance(value, (list, tuple)):
+            return any(cls._holds_a_value(item) for item in value)
+        return bool(value)
+
+    def _drop_from_the_agents(self, dataset_dict, dataset_ref):
+        for key in CHECKED_AGENT_FIELDS:
+            known = self._subfields(self._schema_field(key))
+            for agent in self._as_list_of_dicts(dataset_dict.get(key)):
+                for subfield in [name for name in agent if name not in known]:
+                    if not known and subfield not in CONTACT_POINT_SUBFIELDS:
+                        continue  # the schema has no such agent field at all: nothing to compare with
+                    if self._holds_a_value(agent.pop(subfield, None)):
+                        log.warning(
+                            "%s: the %s %s has %s but the schema has no such subfield; it is not imported",
+                            dataset_ref or "dataset",
+                            key,
+                            agent.get("uri") or agent.get("name") or "(unnamed)",
+                            subfield,
+                        )
 
     def _drop_from_the_activities(self, dataset_dict):
         """The R8 Activity has no prov:wasAssociatedWith, which the shared parse reads into each activity."""
