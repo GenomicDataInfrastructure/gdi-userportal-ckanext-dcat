@@ -1,3 +1,5 @@
+import logging
+
 from rdflib import XSD, Literal, URIRef, RDF, BNode, DCAT, RDFS
 from rdflib.namespace import Namespace
 from rdflib.namespace import DCTERMS as DCT
@@ -6,7 +8,9 @@ from ckanext.dcat.utils import resource_uri
 from ckanext.dcat.profiles.base import URIRefOrLiteral
 from ckanext.dcat.profiles.euro_dcat_ap_3 import EuropeanDCATAP3Profile
 
-# HealthDCAT-AP namespace. Note: not finalized yet
+log = logging.getLogger(__name__)
+
+# The HealthDCAT-AP namespace used by the profiles in this module.
 HEALTHDCATAP = Namespace("http://healthdataportal.eu/ns/health#")
 
 # Data Privacy Vocabulary namespace
@@ -150,28 +154,61 @@ class EuropeanHealthDCATAPProfile(EuropeanDCATAP3Profile):
         for annotation_ref in self.g.objects(dataset_ref, DQV.hasQualityAnnotation):
             annotation_dict = {}
 
-            # Get the body (must be a URI)
-            body = self._object_value(annotation_ref, OA.hasBody)
-            if body and isinstance(body, str) and body.startswith(("http://", "https://")):
+            # The body and the target are IRIs. Read as such, not through _object_value, which gives the
+            # rdfs:label of an IRI that has one and so loses the IRI.
+            body = self._single_http_iri(annotation_ref, OA.hasBody, "oa:hasBody")
+            if body:
                 annotation_dict["body"] = body
 
-            # Get the target (must be a URI)
-            target = self._object_value(annotation_ref, OA.hasTarget)
-            if target and isinstance(target, str) and target.startswith(("http://", "https://")):
+            target = self._single_http_iri(annotation_ref, OA.hasTarget, "oa:hasTarget")
+            if target:
                 annotation_dict["target"] = target
 
             # Only include the annotation if both body and target are valid URIs
-            if "body" not in annotation_dict or "target" not in annotation_dict:
+            missing = [key for key in ("body", "target") if key not in annotation_dict]
+            if missing:
+                log.warning(
+                    "%s is a quality annotation without an http(s) IRI as its %s; it is not read",
+                    annotation_ref,
+                    " and ".join(missing),
+                )
                 continue
 
-            # Get the motivation (URI or literal)
-            motivation = self._object_value(annotation_ref, OA.motivatedBy)
+            # The motivation is an IRI (the range of oa:motivatedBy). A literal is ignored.
+            motivation = self._single_http_iri(annotation_ref, OA.motivatedBy, "oa:motivatedBy")
             if motivation:
                 annotation_dict["motivated_by"] = motivation
 
             quality_annotation.append(annotation_dict)
 
         return quality_annotation
+
+    @staticmethod
+    def _is_http_iri(node):
+        return isinstance(node, URIRef) and str(node).startswith(("http://", "https://"))
+
+    def _single_http_iri(self, subject, predicate, label):
+        """
+        The one http(s) IRI of a property that the CKAN field holds a single value of; None when there is none.
+
+        The property allows several values: the first IRI by text is kept, so it is the same on every harvest.
+        A value that is not an http(s) IRI, and every IRI after the first, is not read, and the log says so.
+        """
+        values = sorted(self.g.objects(subject, predicate), key=str)
+        iris = [value for value in values if self._is_http_iri(value)]
+        for value in values:
+            if value not in iris:
+                log.warning("%s has %s %r, which is not an http(s) IRI; it is not read", subject, label, str(value))
+        if len(iris) > 1:
+            log.warning(
+                "%s has %d %s IRIs but only one is read: %s is kept, dropped: %s",
+                subject,
+                len(iris),
+                label,
+                iris[0],
+                ", ".join(str(iri) for iri in iris[1:]),
+            )
+        return str(iris[0]) if iris else None
 
     def _parse_retention_period(self, subject_ref):
         """
@@ -315,8 +352,8 @@ class EuropeanHealthDCATAPProfile(EuropeanDCATAP3Profile):
 
     def _add_quality_annotation(self, dataset_dict, dataset_ref):
         """
-        Serialize qualified_annotation entries into RDF as DQV.QualityAnnotations.
-        Only URI-based body, target, and motivation values are supported.
+        Serialize quality_annotation entries into RDF as DQV.QualityAnnotations.
+        body, target and motivated_by are written only when they are http(s) IRIs.
         """
         quality_annotation = self._get_dict_value(dataset_dict, "quality_annotation")
 
@@ -401,7 +438,7 @@ class EuropeanHealthDCATAPProfile(EuropeanDCATAP3Profile):
         # Call parent method to add standard agent properties
         super()._add_agents(dataset_ref, dataset_dict, agent_key, rdf_predicate, first_only)
         
-        # Now add healthdcatap:publisherNote for each agent
+        # healthdcatap:publisherNote for each agent
         agent = dataset_dict.get(agent_key)
         if isinstance(agent, list) and len(agent) and self._not_empty_dict(agent[0]):
             agents = [agent[0]] if first_only else agent
@@ -412,7 +449,7 @@ class EuropeanHealthDCATAPProfile(EuropeanDCATAP3Profile):
                     agent_ref = CleanedURIRef(agent_uri)
                 else:
                     # For BNode agents, we need to find them in the graph
-                    # This is more complex, so we'll skip for now as they should have URIs
+                    # A blank node agent has no IRI to attach the note to, so the note is not written
                     continue
                 
                 # Add publisherNote if it exists

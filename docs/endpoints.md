@@ -42,6 +42,8 @@ RDF representations will be advertised using `<link rel="alternate">` tags on th
 </head>
 ```
 
+Dataset series have the same endpoints under `/dataset_series/{dataset-id}.{format}`.
+
 Check the [RDF DCAT Serializer](writing-profiles.md#rdf-dcat-serializer) section for more details about how these are generated and how to customize the output using [profiles](profiles.md#profiles).
 
 
@@ -49,6 +51,11 @@ You can specify the profile by using the `profiles=<profile1>,<profile2>` query 
 
 * [https://opendata.swiss/en/dataset/verbreitung-der-steinbockkolonien.xml?profiles=euro_dcat_ap](https://opendata.swiss/en/dataset/verbreitung-der-steinbockkolonien.xml?profiles=euro_dcat_ap)
 * [https://opendata.swiss/en/dataset/verbreitung-der-steinbockkolonien.jsonld?profiles=schemaorg](https://opendata.swiss/en/dataset/verbreitung-der-steinbockkolonien.jsonld?profiles=schemaorg)
+
+Without the parameter the dataset is serialized with the profiles of [`ckanext.dcat.rdf.profiles`](configuration.md#ckanextdcatrdfprofiles)
+(or the default ones). The export does not follow the [metadata profile](configuration.md) of the harvest source a
+dataset came from: that profile only selects how a source is parsed, and the dataset does not store it. To get another
+chain, such as the R8 one, for a dataset, pass it in `profiles`.
 
 
 
@@ -64,7 +71,11 @@ This endpoint base path can be customized if necessary using the [`ckanext.dcat.
 
 The custom endpoint **must** start with a forward slash (`/`) and contain the `{_format}` placeholder.
 
-As described previously, the extension will determine the RDF serialization format returned.
+The extension determines the RDF serialization format from the extension, as for the dataset endpoint.
+
+Two harvest sources may publish the same dataset URI, and each keeps its own dataset in CKAN. The catalog is one RDF
+graph, so datasets with the same URI become one node in it and carry the values of both. Give the datasets of a
+catalogue distinct URIs, or serialize them one by one, when that matters.
 
 * http://demo.ckan.org/catalog.rdf
 * http://demo.ckan.org/catalog.xml
@@ -103,7 +114,7 @@ The catalog endpoint also supports a `modified_since` parameter to restrict data
 
 It is possible to specify the profile(s) to use for the serialization using the `profiles` parameter:
 
-    http://demo.ckan.org/catalog.xml?profiles=euro_dcat_ap,sweden_dcat_ap
+    http://demo.ckan.org/catalog.xml?profiles=euro_dcat_ap_2,euro_dcat_ap_scheming
 
 To filter the output, the catalog endpoint supports the `q` and `fq` parameters to specify a [search query](https://solr.apache.org/guide/solr/latest/query-guide/dismax-query-parser.html#q-parameter) or [filter query](https://solr.apache.org/guide/solr/latest/query-guide/common-query-parameters.html#fq-filter-query-parameter):
 

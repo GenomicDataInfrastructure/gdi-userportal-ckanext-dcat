@@ -1,5 +1,7 @@
 import datetime
 import json
+import logging
+import re
 from urllib.parse import quote
 
 from ckan.lib.helpers import resource_formats
@@ -10,8 +12,11 @@ from geomet import InvalidGeoJSONException, wkt
 from rdflib import BNode, Literal, URIRef, term, PROV
 from rdflib.namespace import ORG, RDF, RDFS, SKOS, XSD, Namespace
 
+from ckanext.dcat.schema_fields import is_multiple_text
 from ckanext.dcat.utils import DCAT_EXPOSE_SUBCATALOGS
 from ckanext.dcat.validators import is_date, is_year, is_year_month
+
+log = logging.getLogger(__name__)
 
 CNT = Namespace("http://www.w3.org/2011/content#")
 CR = Namespace("http://mlcommons.org/croissant/")
@@ -97,6 +102,10 @@ class URIRefOrLiteral(object):
             # In case something goes wrong: use Literal
             return Literal(value, lang=lang)
 
+# What makes a text an IRI at all: a scheme. Anything else would be written as a relative IRI (<www.example.org>).
+IRI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+
+
 class CleanedURIRef(object):
     """Performs some basic URL encoding on value before creating an URIRef object.
 
@@ -132,6 +141,11 @@ class RDFProfile(object):
     _dataset_schema = None
 
     _form_languages = None
+
+    # Whether a value that is not an integer where one is expected is kept as it is (the schema then
+    # rejects it and a harvester that imports without invalid values can report it) instead of being
+    # lost. The parser sets it; see RDFParser(keep_invalid_values=...).
+    keep_invalid_values = False
 
     # Cache for mappings of licenses URL/title to ID built when needed in
     # _license().
@@ -268,6 +282,11 @@ class RDFProfile(object):
                     fallback = str(o)
             elif len(list(self.g.objects(o, RDFS.label))):
                 return str(next(self.g.objects(o, RDFS.label)))
+            elif isinstance(o, BNode):
+                text = self._blank_node_text(o)
+                if text:
+                    return text
+                self._warn_about_blank_node_without_text(subject, predicate)
             else:
                 return str(o)
         return fallback
@@ -314,21 +333,29 @@ class RDFProfile(object):
 
         return object_value
 
-    def _object_value_int(self, subject, predicate):
+    def _object_value_int(self, subject, predicate, keep_invalid=None):
         """
         Given a subject and a predicate, returns the value of the object as an
         integer
 
         Both subject and predicate must be rdflib URIRef or BNode objects
 
-        If the value can not be parsed as intger, returns None
+        If the value can not be parsed as an integer, returns None. With
+        ``keep_invalid`` (by default the ``keep_invalid_values`` of the profile) it
+        returns the value as it is instead of losing it: the schema then rejects it
+        ("Invalid integer") and a harvester that imports the dataset without the
+        invalid value (ckanext.dcat.harvesters.invalid_values) reports which value
+        was left out.
         """
+        if keep_invalid is None:
+            keep_invalid = self.keep_invalid_values
         object_value = self._object_value(subject, predicate)
         if object_value:
             try:
                 return int(float(object_value))
-            except ValueError:
-                pass
+            except (ValueError, OverflowError):
+                if keep_invalid:
+                    return object_value
         return None
 
     def _object_value_int_list(self, subject, predicate):
@@ -374,9 +401,49 @@ class RDFProfile(object):
 
         Both subject and predicate must be rdflib URIRef or BNode  objects
 
+        A blank node gives its text (see `_blank_node_text`), and nothing if it has none:
+        its internal id says nothing to a reader.
+
         If no values found, returns an empty list
         """
-        return [str(o) for o in self.g.objects(subject, predicate)]
+        values = []
+        for o in self.g.objects(subject, predicate):
+            if isinstance(o, BNode):
+                text = self._blank_node_text(o)
+                if text:
+                    values.append(text)
+                else:
+                    self._warn_about_blank_node_without_text(subject, predicate)
+            else:
+                values.append(str(o))
+        return values
+
+    @staticmethod
+    def _warn_about_blank_node_without_text(subject, predicate):
+        """A blank node with no label, title, notation or description stands for nothing: say so, so that a
+        source that sends such nodes can be found."""
+        log.warning("%s has a blank node for %s without any text (label, title, notation or description); it is left out", subject, predicate)
+
+    def _blank_node_text(self, node):
+        """
+        The text a blank node stands for: its label, preferred label, title, notation
+        or description, in that order, in the default language if there is one.
+        Returns an empty string for a node without any of them.
+
+        A graph does not keep an order, so the literals are sorted (by language, then
+        text) and a node gives the same text on every run.
+        """
+        for predicate in (RDFS.label, SKOS.prefLabel, DCT.title, SKOS.notation, DCT.description):
+            literals = sorted(
+                (o for o in self.g.objects(node, predicate) if isinstance(o, Literal)),
+                key=lambda literal: (literal.language or "", str(literal)),
+            )
+            for literal in literals:
+                if literal.language and literal.language == self._default_lang:
+                    return str(literal)
+            if literals:
+                return str(literals[0])
+        return ""
 
     def _object_value_list_multilingual(self, subject, predicate):
         """
@@ -1006,6 +1073,26 @@ class RDFProfile(object):
 
         return agent_ref
 
+    @staticmethod
+    def _as_dict_list(value):
+        """
+        A dict, or the list of dicts that the parser and repeating subfields give,
+        as a list of dicts. A JSON string of those is decoded. Anything else gives an empty
+        list, with a warning when there was a value.
+        """
+        if isinstance(value, str) and value.lstrip()[:1] in ("[", "{"):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                pass
+        if isinstance(value, dict):
+            return [value] if value else []
+        if isinstance(value, (list, tuple)):
+            return [item for item in value if isinstance(item, dict) and item]
+        if value:
+            log.warning("%r is not a dict or a list of dicts; it is not written", value)
+        return []
+
     def _add_contact_to_graph(self, subject, predicate, contact):
         contact_uri = contact.get("uri")
         if contact_uri:
@@ -1034,13 +1121,31 @@ class RDFProfile(object):
             "identifier",
             _type=URIRefOrLiteral,
         )
-        self._add_triple_from_dict(
-            contact,
-            contact_details,
-            VCARD.hasURL,
-            "url",
-            _type=URIRef,
-        )
+        # contact["url"] is a list when it comes from the parser or a multiple_text field
+        urls = self._get_dict_value(contact, "url")
+        if isinstance(urls, str):
+            urls = [urls]
+        for url in urls or []:
+            if url and str(url).strip():
+                target = self._iri_or_warn(url, f"the contact url of {contact_details}")
+                if target is not None:
+                    self.g.add((contact_details, VCARD.hasURL, target))
+
+    @staticmethod
+    def _iri_or_warn(value, what):
+        """
+        The IRI for a value that a CKAN field holds, or None.
+
+        Where a property takes an IRI, a value that has a scheme is written (``CleanedURIRef`` encodes
+        what an IRI cannot hold, a space say) and a value that has none is not: ``www.example.org`` would
+        become the relative IRI ``<www.example.org>``. It is reported with what it was meant for, instead
+        of being written wrongly or dropped without a trace.
+        """
+        text = str(value).strip()
+        if IRI_SCHEME.match(text):
+            return CleanedURIRef(text)
+        log.warning("%s %r is not an IRI (it has no scheme); it is not written", what, str(value))
+        return None
 
     def _add_spatial_value_to_graph(self, spatial_ref, predicate, value):
         """
@@ -1232,14 +1337,14 @@ class RDFProfile(object):
 
     def _set_list_dataset_value(self, dataset_dict, key, value):
         schema_field = self._schema_field(key)
-        if schema_field and "scheming_multiple_text" in schema_field["validators"]:
+        if is_multiple_text(schema_field):
             return self._set_dataset_value(dataset_dict, key, value)
         else:
             return self._set_dataset_value(dataset_dict, key, json.dumps(value))
 
     def _set_list_resource_value(self, resource_dict, key, value):
         schema_field = self._schema_resource_field(key)
-        if schema_field and "scheming_multiple_text" in schema_field["validators"]:
+        if is_multiple_text(schema_field):
             resource_dict[key] = value
         else:
             resource_dict[key] = json.dumps(value)
